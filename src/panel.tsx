@@ -571,6 +571,13 @@ function ParameterField({ param }: { param: JenkinsParameterDef }) {
   )
 }
 
+function formatConsoleOutput(raw: string): string {
+  return raw
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+}
+
 function ConsoleLogView({
   job,
   log
@@ -580,7 +587,7 @@ function ConsoleLogView({
 }) {
   const loading = read(consoleLoadingAtom)
   const busy = read(busyActionAtom)
-  const rawText = log.text || '(No console output yet)'
+  const rawText = formatConsoleOutput(log.text || '(No console output yet)')
   const maxChars = 14000
   const truncated = rawText.length > maxChars
   const displayText = truncated ? rawText.slice(rawText.length - maxChars) : rawText
@@ -637,7 +644,7 @@ function ConsoleLogView({
       )}
 
       <Box border={true} background="muted" radius="sm" padding="sm">
-        <Code>{displayText}</Code>
+        <Code block>{displayText}</Code>
       </Box>
     </Stack>
   )
