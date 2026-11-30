@@ -171,6 +171,25 @@ async function loadDashboard(force = false): Promise<void> {
   }
 }
 
+function isVersionParamName(name: string): boolean {
+  const n = name.trim()
+  return /^(.*[_-])?(version|ver|tag|release)$/i.test(n) || /version/i.test(n)
+}
+
+function incrementVersion(version: string): string {
+  const trimmed = version.trim()
+  if (!trimmed) return trimmed
+  const match = /^(.*?)(\d+)([^\d]*)$/.exec(trimmed)
+  if (!match) return trimmed
+  const [, prefix, numStr, suffix] = match
+  const nextNum = parseInt(numStr, 10) + 1
+  const padded =
+    numStr.length > 1 && numStr.startsWith('0')
+      ? String(nextNum).padStart(numStr.length, '0')
+      : String(nextNum)
+  return `${prefix}${padded}${suffix}`
+}
+
 async function openJobDetail(job: JenkinsJob): Promise<void> {
   set(selectedJobAtom, job)
   set(consoleLogAtom, null)
@@ -185,6 +204,23 @@ async function openJobDetail(job: JenkinsJob): Promise<void> {
     for (const p of detail.parameters) {
       if (p.type.includes('Boolean')) {
         initialParams[p.name] = Boolean(p.defaultValue)
+      } else if (
+        !p.type.includes('Choice') &&
+        !p.type.includes('Password') &&
+        isVersionParamName(p.name)
+      ) {
+        let prevVal: string | undefined
+        for (const b of detail.builds) {
+          const val = b.parameters?.[p.name]
+          if (typeof val === 'string' && val.trim().length > 0) {
+            prevVal = val.trim()
+            break
+          }
+        }
+        if (!prevVal && p.defaultValue !== undefined) {
+          prevVal = String(p.defaultValue).trim()
+        }
+        initialParams[p.name] = prevVal ? incrementVersion(prevVal) : ''
       } else if (p.defaultValue !== undefined) {
         initialParams[p.name] = String(p.defaultValue)
       } else if (p.choices && p.choices.length > 0) {
@@ -750,13 +786,14 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
             <Card key={b.number}>
               <Stack gap="xs">
                 <Row justify="between" align="center">
-                  <Row gap="xs" align="center">
+                  <Row gap="xs" align="center" wrap>
                     <Text size="sm" weight="semibold">
                       #{b.number}
                     </Text>
                     <Badge tone={statusTone(b.building ? 'building' : b.result)}>
                       {b.building ? 'Building' : b.result ?? 'Pending'}
                     </Badge>
+                    {b.version && <Badge tone="neutral">{b.version}</Badge>}
                   </Row>
                   <Row gap="xs">
                     {b.building && (
@@ -839,7 +876,7 @@ function JobCard({ job }: { job: JenkinsJob }) {
         <Row justify="between" align="center">
           <Text size="xs" tone="secondary">
             {last
-              ? `#${last.number} · ${last.building ? 'Running' : formatDuration(last.duration)} · ${formatRelativeTime(last.timestamp)}`
+              ? `#${last.number}${last.version ? ` · ${last.version}` : ''} · ${last.building ? 'Running' : formatDuration(last.duration)} · ${formatRelativeTime(last.timestamp)}`
               : 'No builds yet'}
           </Text>
           <Row gap="xs">
@@ -1412,7 +1449,10 @@ function BuildsHistoryView({
                     >
                       {compactText(shortName, 32)}
                     </Button>
-                    <Badge tone={statusTone(job.status)}>{`#${last.number} ${statusLabel(job.status)}`}</Badge>
+                    <Row gap="xs" align="center" wrap>
+                      {last.version && <Badge tone="neutral">{last.version}</Badge>}
+                      <Badge tone={statusTone(job.status)}>{`#${last.number} ${statusLabel(job.status)}`}</Badge>
+                    </Row>
                   </Row>
                   {folder && (
                     <Text size="xs" tone="secondary">

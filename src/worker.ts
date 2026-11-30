@@ -14,7 +14,7 @@ import type {
 } from './protocol'
 import './protocol'
 
-export const CURRENT_VERSION = '1.0.2'
+export const CURRENT_VERSION = '1.0.3'
 const CACHE_KEY = 'cachedDashboard'
 const CONFIG_STORAGE_KEY = 'jenkinsConfig'
 const FAVORITES_STORAGE_KEY = 'jenkinsFavorites'
@@ -43,6 +43,7 @@ type RawJenkinsBuild = {
   displayName?: string
   actions?: Array<{
     causes?: Array<{ shortDescription?: string }>
+    parameters?: Array<{ name?: string; value?: unknown }>
   }>
 }
 
@@ -156,19 +157,72 @@ export function mapJobStatus(color: string | undefined, building: boolean | unde
   return 'not_built'
 }
 
+export function incrementVersion(version: string): string {
+  const trimmed = version.trim()
+  if (!trimmed) return trimmed
+  const match = /^(.*?)(\d+)([^\d]*)$/.exec(trimmed)
+  if (!match) return trimmed
+  const [, prefix, numStr, suffix] = match
+  const nextNum = parseInt(numStr, 10) + 1
+  const padded =
+    numStr.length > 1 && numStr.startsWith('0')
+      ? String(nextNum).padStart(numStr.length, '0')
+      : String(nextNum)
+  return `${prefix}${padded}${suffix}`
+}
+
+function extractVersionFromParams(params: Record<string, string>): string | undefined {
+  const entries = Object.entries(params).filter(([, v]) => v.trim().length > 0)
+  if (entries.length === 0) return undefined
+
+  const exactOrder = [
+    'version',
+    'app_version',
+    'release_version',
+    'build_version',
+    'image_version',
+    'tag',
+    'image_tag',
+    'ver'
+  ]
+  for (const key of exactOrder) {
+    const found = entries.find(([k]) => k.toLowerCase() === key)
+    if (found) return found[1].trim()
+  }
+
+  const containsVersion = entries.find(([k]) => /version/i.test(k))
+  if (containsVersion) return containsVersion[1].trim()
+
+  const suffixMatch = entries.find(([k]) => /(^|[_-])(ver|tag)$/i.test(k))
+  if (suffixMatch) return suffixMatch[1].trim()
+
+  return undefined
+}
+
 function normalizeBuild(raw: RawJenkinsBuild): JenkinsBuildSummary {
   let cause: string | undefined
+  const parameters: Record<string, string> = {}
   if (Array.isArray(raw.actions)) {
     for (const action of raw.actions) {
-      if (Array.isArray(action?.causes) && action.causes.length > 0) {
+      if (!cause && Array.isArray(action?.causes) && action.causes.length > 0) {
         const desc = action.causes[0]?.shortDescription
         if (typeof desc === 'string' && desc.trim()) {
           cause = desc.trim()
-          break
+        }
+      }
+      if (Array.isArray(action?.parameters)) {
+        for (const p of action.parameters) {
+          if (!p?.name || p.value === undefined || p.value === null) continue
+          if (typeof p.value === 'string' || typeof p.value === 'number' || typeof p.value === 'boolean') {
+            parameters[p.name] = String(p.value)
+          }
         }
       }
     }
   }
+
+  const version = extractVersionFromParams(parameters)
+  const hasParams = Object.keys(parameters).length > 0
 
   return {
     number: Number(raw.number ?? 0),
@@ -179,7 +233,9 @@ function normalizeBuild(raw: RawJenkinsBuild): JenkinsBuildSummary {
     ...(typeof raw.estimatedDuration === 'number' ? { estimatedDuration: raw.estimatedDuration } : {}),
     url: String(raw.url ?? ''),
     ...(typeof raw.displayName === 'string' && raw.displayName ? { displayName: raw.displayName } : {}),
-    ...(cause ? { cause } : {})
+    ...(cause ? { cause } : {}),
+    ...(version ? { version } : {}),
+    ...(hasParams ? { parameters } : {})
   }
 }
 
@@ -572,7 +628,7 @@ export async function fetchDashboard(
   }
 
   const jobFields =
-    'name,fullName,url,color,buildable,inQueue,healthReport[score],lastBuild[number,result,building,timestamp,duration,estimatedDuration,url,displayName]'
+    'name,fullName,url,color,buildable,inQueue,healthReport[score],lastBuild[number,result,building,timestamp,duration,estimatedDuration,url,displayName,actions[parameters[name,value]]]'
   const tree = `jobs[${jobFields},jobs[${jobFields},jobs[${jobFields}]]]`
   const jobsEndpoint = config.viewName
     ? `/view/${encodeURIComponent(config.viewName)}/api/json?tree=${encodeURIComponent(tree)}`
@@ -902,7 +958,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     try {
       const tree =
-        'name,fullName,url,color,buildable,inQueue,healthReport[score],property[parameterDefinitions[name,type,description,defaultParameterValue[value],choices]],builds[number,result,building,timestamp,duration,estimatedDuration,url,displayName,actions[causes[shortDescription]]]{0,20}'
+        'name,fullName,url,color,buildable,inQueue,healthReport[score],property[parameterDefinitions[name,type,description,defaultParameterValue[value],choices]],builds[number,result,building,timestamp,duration,estimatedDuration,url,displayName,actions[causes[shortDescription],parameters[name,value]]]{0,20}'
       const raw = await jenkinsJson<
         RawJenkinsJob & {
           property?: Array<{ parameterDefinitions?: RawJenkinsParameterDef[] }>

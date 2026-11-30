@@ -230,7 +230,10 @@ test('fetches jobDetail, triggers parameterized build with crumb, and reads cons
               timestamp: 1700000000000,
               duration: 45000,
               url: 'https://jenkins.example.dev/job/deploy-prod/42/',
-              actions: [{ causes: [{ shortDescription: 'Started by user Demo' }] }]
+              actions: [
+                { causes: [{ shortDescription: 'Started by user Demo' }] },
+                { parameters: [{ name: 'VERSION', value: '1.2.9' }] }
+              ]
             }
           ]
         })
@@ -255,6 +258,11 @@ test('fetches jobDetail, triggers parameterized build with crumb, and reads cons
   const detail = await activeWorker.request('jenkins.jobDetail', { fullName: 'deploy-prod' })
   assert.equal(detail.parameters.length, 2)
   assert.equal(detail.builds[0]?.cause, 'Started by user Demo')
+  assert.equal(detail.builds[0]?.version, '1.2.9')
+  assert.equal(detail.builds[0]?.parameters?.VERSION, '1.2.9')
+  assert.equal(main.incrementVersion('1.2.9'), '1.2.10')
+  assert.equal(main.incrementVersion('v2.0.05'), 'v2.0.06')
+  assert.equal(main.incrementVersion('1.0.3-rc.1'), '1.0.3-rc.2')
 
   const trigger = await activeWorker.request('jenkins.triggerBuild', {
     fullName: 'deploy-prod',

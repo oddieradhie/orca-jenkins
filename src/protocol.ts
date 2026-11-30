@@ -25,6 +25,8 @@ export type JenkinsBuildSummary = {
   url: string
   displayName?: string
   cause?: string
+  version?: string
+  parameters?: Record<string, string>
 }
 
 export type JenkinsJob = {
