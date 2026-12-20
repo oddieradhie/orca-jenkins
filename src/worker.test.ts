@@ -264,7 +264,18 @@ test('keeps a 1,040-job panel in sync from favorite replies despite stale data',
   const filter = { type: 'Tabs', label: 'Status Filter' }
   const firstStar = ui.findAll(button('☆'))[0]!
   const targetStar = ui.findAll(button('☆'))[1]!
+  // activate() schedules a startup refresh 500 ms out; let its fetches and push land before
+  // asserting that a favorite toggle does neither.
+  const deadline = Date.now() + 5000
+  while (
+    !['/api/json', '/queue/api/json', '/computer/api/json'].every((path) => requests.includes(path)) ||
+    !activeWorker.posts.some(({ event }) => event === 'jenkins.refreshed')
+  ) {
+    assert.ok(Date.now() < deadline, 'the startup refresh did not finish within 5s')
+    await new Promise<void>((resolve) => setTimeout(resolve, 10))
+  }
   requests.length = 0
+  const postsBefore = activeWorker.posts.length
   const callCount = host.callsOf('plugin.request').length
   await Promise.all([ui.press(targetStar), ui.press(targetStar), ui.press(firstStar)])
   assert.ok(ui.find(button('★')), 'the row updates without a dashboard event')
@@ -273,7 +284,7 @@ test('keeps a 1,040-job panel in sync from favorite replies despite stale data',
     { name: 'jenkins.toggleFavorite', input: { fullName: job.fullName } }
   ])
   assert.deepEqual(requests, [])
-  assert.deepEqual(activeWorker.posts.map(({ event }) => event), [])
+  assert.deepEqual(activeWorker.posts.slice(postsBefore).map(({ event }) => event), [])
 
   await ui.post('jenkins.refreshed', dashboard)
   assert.ok(ui.find(button('★')), 'a stale push must not undo a star')
