@@ -14,7 +14,7 @@ import type {
 } from './protocol'
 import { compareJobs } from './protocol'
 
-export const CURRENT_VERSION = '1.0.4'
+export const CURRENT_VERSION = '1.0.5'
 const CACHE_KEY = 'cachedDashboard'
 const CONFIG_STORAGE_KEY = 'jenkinsConfig'
 const FAVORITES_STORAGE_KEY = 'jenkinsFavorites'
