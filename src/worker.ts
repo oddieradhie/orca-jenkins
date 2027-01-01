@@ -518,8 +518,6 @@ async function jenkinsJson<T>(
   return (await res.json()) as T
 }
 
-// jenkinsFetch clears its timer before the body is read. This one covers the body too,
-// so a hanging body cannot hang a poll.
 // Resolves to null on failure or after `ms`, even if the request ignores its abort signal.
 function boundedRead<T>(read: Promise<T>, ms: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -529,6 +527,8 @@ function boundedRead<T>(read: Promise<T>, ms: number): Promise<T | null> {
   return Promise.race([read.catch(() => null), limit]).finally(() => clearTimeout(timer))
 }
 
+// jenkinsFetch clears its timer before the body is read. This one covers the body too,
+// so a hanging body cannot hang a poll.
 async function withTimeout<T>(
   parent: AbortSignal | undefined,
   run: (signal: AbortSignal) => Promise<T>,

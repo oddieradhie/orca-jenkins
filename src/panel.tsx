@@ -1935,6 +1935,12 @@ const RESULT_STATUS: Record<string, JenkinsJobStatus> = {
   NOT_BUILT: 'not_built'
 }
 
+function rowStatusLabel(r: JenkinsRecentBuild): string {
+  if (r.building) return 'Building'
+  if (!r.result) return 'Pending'
+  return statusLabel(RESULT_STATUS[r.result] ?? r.result)
+}
+
 function BuildsHistoryView({
   activeBuilds,
   jobs,
@@ -1948,6 +1954,11 @@ function BuildsHistoryView({
 
   // An old cache or a failed lean read has no recentBuilds: the list comes from the jobs tree.
   const recent = recentBuilds ?? recentFromJobs(jobs)
+  // The lean read has no parameters: the version comes from the job's last build, when it is the same build.
+  const versionOf = (r: JenkinsRecentBuild): string | undefined => {
+    const last = jobs.find((j) => j.fullName === r.jobFullName)?.lastBuild
+    return last && last.number === r.number && last.version ? last.version : undefined
+  }
 
   const makeStubJob = (fullName: string, url: string, build?: JenkinsRecentBuild): JenkinsJob => {
     const existing = jobs.find((j) => j.fullName === fullName)
@@ -2065,9 +2076,12 @@ function BuildsHistoryView({
                     <Button size="xs" variant="ghost" tooltip={shownName} onPress={() => void openJobDetail(stub())}>
                       {compactText(shortName, 32)}
                     </Button>
-                    <Badge tone={statusTone(r.building ? 'building' : r.result)}>
-                      {`#${r.number} ${r.building ? 'Building' : r.result ?? 'Pending'}`}
-                    </Badge>
+                    <Row gap="xs" align="center" wrap>
+                      {versionOf(r) && <Badge tone="neutral">{versionOf(r)}</Badge>}
+                      <Badge tone={statusTone(r.building ? 'building' : r.result)}>
+                        {`#${r.number} ${rowStatusLabel(r)}`}
+                      </Badge>
+                    </Row>
                   </Row>
                   {folder && (
                     <Text size="xs" muted>

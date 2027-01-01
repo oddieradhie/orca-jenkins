@@ -618,10 +618,14 @@ const recentRow = (over: Partial<JenkinsRecentBuild> = {}): JenkinsRecentBuild =
   duration: 9000,
   ...over
 })
-const recentHost = (recent: JenkinsRecentBuild[] | undefined, extra: Record<string, unknown> = {}) =>
+const recentHost = (
+  recent: JenkinsRecentBuild[] | undefined,
+  extra: Record<string, unknown> = {},
+  jobs: JenkinsJob[] = []
+) =>
   mockHost({
     requests: {
-      'jenkins.dashboard': { ...dashboard, jobs: [], ...(recent === undefined ? {} : { recentBuilds: recent }) },
+      'jenkins.dashboard': { ...dashboard, jobs, ...(recent === undefined ? {} : { recentBuilds: recent }) },
       ...extra
     }
   })
@@ -701,4 +705,34 @@ test('a long Recent Builds name is cut at 32 characters like the other rows', as
   assert.ok(texts.every((t) => !t.includes('x'.repeat(32))), 'no drawn text is longer than 32 characters')
   assert.ok(shown.includes('"tooltip"'), 'the full name stays in the tooltip')
   p.unmount()
+})
+
+test('a Recent Builds row shows the version of the same build from the jobs list only', async () => {
+  const withVersion = (number: number): JenkinsJob => ({
+    ...job,
+    fullName: 'demo/app',
+    name: 'app',
+    lastBuild: { number, result: 'SUCCESS', building: false, timestamp: now - 1000, duration: 1, url: '', version: '2.4.1' }
+  })
+  const same = await mount(panel, { host: recentHost([recentRow({ jobFullName: 'demo/app', number: 12 })], {}, [withVersion(12)]) })
+  assert.ok(JSON.stringify(same.tree()).includes('2.4.1'), 'the version of the matching build is shown')
+  same.unmount()
+
+  const other = await mount(panel, { host: recentHost([recentRow({ jobFullName: 'demo/app', number: 11 })], {}, [withVersion(12)]) })
+  assert.ok(!JSON.stringify(other.tree()).includes('2.4.1'), 'a different build has no version badge')
+  other.unmount()
+})
+
+test('a Recent Builds row labels its result in words, and a build with no result is Pending', async () => {
+  const ok = await mount(panel, { host: recentHost([recentRow({ number: 12, result: 'SUCCESS' })]) })
+  assert.ok(JSON.stringify(ok.tree()).includes('#12 Success'), 'SUCCESS reads as Success')
+  ok.unmount()
+
+  const aborted = await mount(panel, { host: recentHost([recentRow({ number: 13, result: 'ABORTED' })]) })
+  assert.ok(JSON.stringify(aborted.tree()).includes('#13 Aborted'), 'ABORTED reads as Aborted')
+  aborted.unmount()
+
+  const pending = await mount(panel, { host: recentHost([recentRow({ number: 14, result: null, building: false })]) })
+  assert.ok(JSON.stringify(pending.tree()).includes('#14 Pending'), 'no result and not building is Pending')
+  pending.unmount()
 })
