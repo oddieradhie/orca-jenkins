@@ -106,6 +106,8 @@ const paramValuesAtom = atom<Record<string, string | boolean>>({})
 const consoleLogAtom = atom<JenkinsConsoleLog | null>(null)
 const consoleLoadingAtom = atom<boolean>(false)
 const logSearchAtom = atom<string>('')
+// Counts opens of a console log; the search field remounts on each, so it shows the filter in force.
+const logOpensAtom = atom<number>(0)
 const SEARCH_DEBOUNCE_MS = 250
 const STAGE_MAX_DELAY_MS = 30000
 let searchTimer: ReturnType<typeof setTimeout> | null = null
@@ -385,6 +387,7 @@ function setLogSearch(value: string): void {
 function openConsoleLog(fullName: string, buildNumber: number): void {
   closeLiveLog()
   resetLogSearch()
+  set(logOpensAtom, read(logOpensAtom) + 1)
   const follower: LogFollower = new LogFollower({
     fetchChunk: async (start, signal): Promise<LogChunk> => {
       const res = await plugin.request(
@@ -1006,8 +1009,8 @@ function ConsoleLogView({
         labelHidden={true}
         placeholder="Search log"
         type="search"
-        key={`${job.fullName}#${log.buildNumber}`}
-        defaultValue=""
+        key={`${job.fullName}#${log.buildNumber}#${read(logOpensAtom)}`}
+        defaultValue={query}
         onChange={(v) => setLogSearch(v)}
       />
       {search && (

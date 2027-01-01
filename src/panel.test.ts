@@ -561,3 +561,48 @@ test('Back to Job after a list Log button loads the job detail and its stages', 
   assert.ok(stageCalls >= 1, 'the stages load')
   p.unmount()
 })
+
+// The field and the filter must agree: a filled field filters the log, an empty one does not.
+const fieldAndFilterAgree = (field: unknown, filtered: boolean) => (field !== '' && field !== undefined) === filtered
+
+test('Refresh Console Log keeps the search field and the filter in step', async () => {
+  const lines = Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n') + '\n'
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.consoleLog': { fullName: 'pipeline-app', buildNumber: 42, text: lines, hasMore: false, textSize: lines.length, building: false, result: 'SUCCESS' }
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await p.press({ type: 'Button', text: 'Console' })
+  await p.type({ type: 'Input', label: 'Search log' }, 'line 1')
+  await sleep(350)
+  p.rerender()
+  assert.ok(JSON.stringify(p.tree()).includes('matching'), 'the filter applies before the refresh')
+
+  await p.press({ type: 'IconButton', label: 'Refresh Console Log' })
+  await sleep(50)
+  p.rerender()
+  const filtered = JSON.stringify(p.tree()).includes('matching')
+  assert.ok(fieldAndFilterAgree(p.valueOf({ type: 'Input', label: 'Search log' }), filtered), 'the field and the filter agree after a refresh')
+  p.unmount()
+})
+
+test('opening and closing Jenkins Settings keeps the search field and the filter in step', async () => {
+  const lines = Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n') + '\n'
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.consoleLog': { fullName: 'pipeline-app', buildNumber: 42, text: lines, hasMore: false, textSize: lines.length, building: false, result: 'SUCCESS' }
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await p.press({ type: 'Button', text: 'Console' })
+  await p.type({ type: 'Input', label: 'Search log' }, 'line 1')
+  await sleep(350)
+  p.rerender()
+  await p.press({ type: 'IconButton', label: 'Jenkins Settings' })
+  await p.press({ type: 'IconButton', label: 'Jenkins Settings' })
+  p.rerender()
+  const filtered = JSON.stringify(p.tree()).includes('matching')
+  assert.ok(fieldAndFilterAgree(p.valueOf({ type: 'Input', label: 'Search log' }), filtered), 'the field and the filter agree after Settings')
+  p.unmount()
+})
