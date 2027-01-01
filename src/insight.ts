@@ -1,4 +1,5 @@
 // Pure helpers shared by the worker and the panel. No Orca imports.
+import type { JenkinsJob, JenkinsRecentBuild } from './protocol'
 
 export const MAX_STAGE_RUNS = 5
 export const MAX_STAGE_NODES = 10
@@ -151,4 +152,47 @@ export function artifactHref(jenkinsUrl: string, buildPath: string, relativePath
   const segments = relativePath.split('/')
   if (segments.some((s) => s === '' || s === '.' || s === '..')) return null
   return `${jenkinsUrl}${buildPath}/artifact/${segments.map((s) => encodeURIComponent(s)).join('/')}`
+}
+
+export const RECENT_BUILDS_MAX = 20
+
+// Multibranch names arrive encoded (`group%2Frepo`). Display only; a bad escape shows as it is.
+export function displayJobName(fullName: string): string {
+  try {
+    return decodeURIComponent(fullName)
+  } catch {
+    return fullName
+  }
+}
+
+// Newest first by timestamp, then by job name so equal times keep their order between polls.
+// Entries without a timestamp are skipped.
+export function newestBuilds(rows: JenkinsRecentBuild[], max = RECENT_BUILDS_MAX): JenkinsRecentBuild[] {
+  return rows
+    .filter((r) => r.timestamp > 0)
+    .slice()
+    .sort((a, b) => b.timestamp - a.timestamp || (a.jobFullName < b.jobFullName ? -1 : a.jobFullName > b.jobFullName ? 1 : 0))
+    .slice(0, max)
+}
+
+// The list built from the jobs tree, used when the lean read is not there.
+export function recentFromJobs(jobs: JenkinsJob[]): JenkinsRecentBuild[] {
+  return newestBuilds(
+    jobs.flatMap((j) => {
+      const b = j.lastBuild
+      if (!b) return []
+      return [
+        {
+          jobFullName: j.fullName,
+          url: b.url || j.url,
+          number: b.number,
+          result: b.result,
+          building: b.building,
+          timestamp: b.timestamp,
+          duration: b.duration,
+          ...(b.cause ? { cause: b.cause } : {})
+        }
+      ]
+    })
+  )
 }

@@ -890,3 +890,196 @@ test('stage log deadline: the newest steps are read first, and the answer keeps 
     stageLogLimits.deadlineMs = 20000
   }
 })
+
+// Starter and canceller (synthetic names only).
+const CAUSE_ACTION = (causes: Array<Record<string, unknown>>) => ({ _class: 'hudson.model.CauseAction', causes })
+const INTERRUPT_ACTION = (causes: Array<Record<string, unknown>>) => ({
+  _class: 'jenkins.model.InterruptedBuildAction',
+  causes
+})
+const USER_INTERRUPT = { _class: 'jenkins.model.CauseOfInterruption$UserInterruption', shortDescription: 'Aborted by Alex Example' }
+const buildOf = (result: string | null, actions: unknown[]) =>
+  main.normalizeBuild({ number: 7, result, building: false, timestamp: 1000, duration: 5, url: 'u', actions: actions as never })
+
+test('a GitLab push build names the person who pushed, not the branch event', () => {
+  const b = buildOf('SUCCESS', [
+    CAUSE_ACTION([{ _class: 'jenkins.branch.BranchEventCause', shortDescription: 'Push event to branch main' }]),
+    CAUSE_ACTION([{ _class: 'com.dabsquared.gitlab.GitLabWebHookCause', shortDescription: 'Started by GitLab push by Sam Example' }])
+  ])
+  assert.equal(b.cause, 'Started by GitLab push by Sam Example')
+  assert.equal(b.abortedBy, undefined)
+})
+
+test('a user start keeps the person, a timer start and branch indexing keep their text', () => {
+  assert.equal(
+    buildOf('SUCCESS', [CAUSE_ACTION([{ shortDescription: 'Started by user Sam Example', userName: 'Sam Example' }])]).cause,
+    'Started by user Sam Example'
+  )
+  assert.equal(
+    buildOf('SUCCESS', [CAUSE_ACTION([{ shortDescription: 'Started by user Alex Example' }])]).cause,
+    'Started by user Alex Example'
+  )
+  assert.equal(buildOf('SUCCESS', [CAUSE_ACTION([{ shortDescription: 'Started by timer' }])]).cause, 'Started by timer')
+  assert.equal(
+    buildOf('SUCCESS', [CAUSE_ACTION([{ shortDescription: 'Branch indexing' }])]).cause,
+    'Branch indexing'
+  )
+  assert.equal(
+    buildOf('SUCCESS', [CAUSE_ACTION([{ shortDescription: 'Started by remote host' }])]).cause,
+    'Started by remote host'
+  )
+})
+
+test('a user cancel names the canceller, and the starter stays the starter', () => {
+  const b = buildOf('ABORTED', [
+    CAUSE_ACTION([{ shortDescription: 'Started by user Sam Example', userName: 'Sam Example' }]),
+    INTERRUPT_ACTION([USER_INTERRUPT])
+  ])
+  assert.equal(b.cause, 'Started by user Sam Example')
+  assert.equal(b.abortedBy, 'Alex Example')
+})
+
+test('a timeout or a superseded build names nobody, and a successful build shows no cancel', () => {
+  const timeout = buildOf('ABORTED', [
+    CAUSE_ACTION([{ shortDescription: 'Started by timer' }]),
+    INTERRUPT_ACTION([{ _class: 'jenkins.model.CauseOfInterruption$TimeoutCause', shortDescription: 'Aborted by timeout' }])
+  ])
+  assert.equal(timeout.abortedBy, undefined)
+  assert.equal(timeout.cause, 'Started by timer')
+
+  const success = buildOf('SUCCESS', [
+    CAUSE_ACTION([{ shortDescription: 'Started by user Sam Example', userName: 'Sam Example' }]),
+    INTERRUPT_ACTION([USER_INTERRUPT])
+  ])
+  assert.equal(success.abortedBy, undefined, 'an interruption on a successful build is not a cancel')
+  assert.equal(success.cause, 'Started by user Sam Example', 'an interruption is never the start cause')
+
+  const onlyInterrupt = buildOf('ABORTED', [INTERRUPT_ACTION([USER_INTERRUPT])])
+  assert.equal(onlyInterrupt.cause, undefined)
+  assert.equal(onlyInterrupt.abortedBy, 'Alex Example')
+})
+
+// Recent Builds (dashboard). Main tree and lean tree are told apart by the `causes[` in the lean one.
+const recentBuildJob = (fullName: string, timestamp: number, number = 3) => ({
+  fullName,
+  url: `https://jenkins.example.invalid/job/${fullName}/`,
+  lastBuild: {
+    number,
+    result: 'SUCCESS',
+    building: false,
+    timestamp,
+    duration: 1000,
+    url: `https://jenkins.example.invalid/job/${fullName}/${number}/`,
+    actions: [CAUSE_ACTION([{ _class: 'hudson.triggers.TimerTrigger$TimerTriggerCause', shortDescription: 'Started by timer' }])]
+  }
+})
+
+function dashboardRoutes(leanJobs: unknown[] | 'fail' | 'slow', mainJobs: unknown[] = []) {
+  globalThis.fetch = (async (url: unknown) => {
+    const u = decodeURIComponent(String(url))
+    if (u.includes('causes[')) {
+      if (leanJobs === 'fail') return jsonResp(500, {})
+      if (leanJobs === 'slow') return new Promise(() => {}) as never
+      return jsonResp(200, { jobs: leanJobs })
+    }
+    if (u.includes('/api/json?tree=jobs[')) return jsonResp(200, { jobs: mainJobs })
+    return defaultRoute()
+  }) as typeof fetch
+}
+
+test('Recent Builds shows the newest builds of every level, newest first, at most 20', async () => {
+  const deep = (levels: number, leaf: unknown): unknown => {
+    let node: Record<string, unknown> = leaf as Record<string, unknown>
+    for (let i = 1; i < levels; i++) node = { fullName: `demo/l${i}`, url: '', jobs: [node] }
+    return node
+  }
+  const flat = Array.from({ length: 25 }, (_, i) => recentBuildJob(`demo-${String(i).padStart(2, '0')}`, 1000 + i))
+  const newestDeep = deep(6, recentBuildJob('demo/l1/l2/l3/l4/l5/deep-job', 9000))
+  dashboardRoutes([...flat, newestDeep])
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+  const data = await activeWorker.request('jenkins.dashboard', { force: true })
+  const rows = data.recentBuilds ?? []
+  assert.equal(rows.length, 20, 'at most 20 rows')
+  assert.equal(rows[0]?.jobFullName, 'demo/l1/l2/l3/l4/l5/deep-job', 'the newest build, at level 6, is first')
+  const times = rows.map((r) => r.timestamp)
+  assert.deepEqual(times, [...times].sort((a, b) => b - a), 'newest first')
+})
+
+test('Recent Builds keeps a stable order for equal timestamps and skips entries without a timestamp', async () => {
+  dashboardRoutes([
+    recentBuildJob('demo-b', 5000),
+    recentBuildJob('demo-a', 5000),
+    recentBuildJob('demo-none', 0)
+  ])
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+  const data = await activeWorker.request('jenkins.dashboard', { force: true })
+  assert.deepEqual(
+    (data.recentBuilds ?? []).map((r) => r.jobFullName),
+    ['demo-a', 'demo-b'],
+    'equal times sort by job name, and the entry without a time is skipped'
+  )
+})
+
+test('Recent Builds carries the starter and the canceller of each build', async () => {
+  const cancelled = recentBuildJob('demo-app', 7000, 12)
+  cancelled.lastBuild.result = 'ABORTED'
+  ;(cancelled.lastBuild.actions as unknown[]).push(INTERRUPT_ACTION([USER_INTERRUPT]))
+  dashboardRoutes([cancelled])
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+  const data = await activeWorker.request('jenkins.dashboard', { force: true })
+  assert.equal(data.recentBuilds?.[0]?.cause, 'Started by timer')
+  assert.equal(data.recentBuilds?.[0]?.abortedBy, 'Alex Example')
+})
+
+test('a failed lean read still loads the dashboard, with Recent Builds from the jobs tree', async () => {
+  dashboardRoutes('fail', [recentBuildJob('demo-app', 4000, 7)])
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+  const data = await activeWorker.request('jenkins.dashboard', { force: true })
+  assert.equal(data.error, undefined, 'the dashboard is not an error')
+  assert.equal(data.jobs.length, 1)
+  assert.equal(data.recentBuilds?.[0]?.jobFullName, 'demo-app')
+  assert.equal(data.recentBuilds?.[0]?.number, 7)
+})
+
+test('the lean read uses six jobs levels, the jobs tree stays at three', () => {
+  const lean = main.deepJobsTree('fullName', 6)
+  assert.equal((lean.match(/jobs\[/g) ?? []).length, 6)
+  const main3 = main.deepJobsTree('fullName', 3)
+  assert.equal((main3.match(/jobs\[/g) ?? []).length, 3)
+})
+
+test('a 425-job dashboard keeps Recent Builds at 20 rows and well under the push limit', async () => {
+  const jobs = Array.from({ length: 425 }, (_, i) =>
+    recentBuildJob(`team-${i % 7}/repo-${i}`, 10000 + i, i + 1)
+  )
+  dashboardRoutes(jobs, jobs.slice(0, 50))
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+  const data = await activeWorker.request('jenkins.dashboard', { force: true })
+  assert.equal(data.recentBuilds?.length, 20)
+  const kib = Math.round(new TextEncoder().encode(JSON.stringify(data)).length / 1024)
+  console.log(`dashboard with 425 jobs: ${kib} KiB`)
+  assert.ok(kib < 256, `dashboard is ${kib} KiB`)
+})
+
+test('an encoded multibranch job name is requested raw, so the path carries %252F', async () => {
+  const seen: string[] = []
+  globalThis.fetch = (async (url: unknown) => {
+    const u = String(url)
+    seen.push(u)
+    if (u.includes('/job/group%252Frepo/api/json')) return jsonResp(200, { name: 'repo', fullName: 'group%2Frepo', builds: [], parameters: [] })
+    return defaultRoute()
+  }) as typeof fetch
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+  await activeWorker.request('jenkins.jobDetail', { fullName: 'group%2Frepo' })
+  assert.ok(seen.some((u) => u.includes('/job/group%252Frepo/')), 'the raw name is encoded once more: %252F')
+})
+
+test('a lean read that hangs is dropped after 10 s, and the dashboard loads from the jobs tree', async () => {
+  dashboardRoutes('slow', [recentBuildJob('demo-app', 4000, 7)])
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+  const started = Date.now()
+  const data = await activeWorker.request('jenkins.dashboard', { force: true })
+  assert.ok(Date.now() - started < 12000, 'the dashboard does not wait past the lean limit')
+  assert.equal(data.error, undefined)
+  assert.equal(data.recentBuilds?.[0]?.jobFullName, 'demo-app')
+})

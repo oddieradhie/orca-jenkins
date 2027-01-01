@@ -45,12 +45,15 @@ import type {
   JenkinsJobStatus,
   JenkinsParameterDef,
   JenkinsQueueItem,
+  JenkinsRecentBuild,
   JenkinsStageLog,
   JenkinsStageRuns
 } from './protocol'
 import { compareJobs } from './protocol'
 import {
+  displayJobName,
   matchLogLines,
+  recentFromJobs,
   splitForView,
   stageStatusInfo,
   VIEW_BLOCK_CHARS,
@@ -1221,6 +1224,9 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
                   <Text size="xs" tone="secondary">
                     {b.cause ?? 'Triggered'}
                   </Text>
+                  {b.abortedBy && (
+                    <Text size="xs" tone="danger">{`Aborted by ${compactText(b.abortedBy, 60)}`}</Text>
+                  )}
                   <Text size="xs" tone="secondary">
                     {b.building ? 'Running' : formatDuration(b.duration)} ·{' '}
                     {formatRelativeTime(b.timestamp)}
@@ -1825,7 +1831,7 @@ export default function Panel() {
           >
             <Tab value="builds" label={`Builds (${activeBuilds.length})`}>
               {mainTab === 'builds' ? (
-                <BuildsHistoryView activeBuilds={activeBuilds} jobs={jobs} />
+                <BuildsHistoryView activeBuilds={activeBuilds} jobs={jobs} recentBuilds={data?.recentBuilds} />
               ) : null}
             </Tab>
             <Tab value="queue" label={`Queue (${counts.queue})`}>
@@ -1920,34 +1926,43 @@ export default function Panel() {
   )
 }
 
+// A job from Recent Builds that is not in the jobs tree: it carries the build's own state.
+const RESULT_STATUS: Record<string, JenkinsJobStatus> = {
+  SUCCESS: 'success',
+  FAILURE: 'failed',
+  UNSTABLE: 'unstable',
+  ABORTED: 'aborted',
+  NOT_BUILT: 'not_built'
+}
+
 function BuildsHistoryView({
   activeBuilds,
-  jobs
+  jobs,
+  recentBuilds
 }: {
   activeBuilds: JenkinsActiveBuild[]
   jobs: JenkinsJob[]
+  recentBuilds?: JenkinsRecentBuild[]
 }) {
   const busy = read(busyActionAtom)
 
-  const recentJobs = jobs
-    .filter((j) => j.lastBuild && j.lastBuild.timestamp > 0)
-    .slice()
-    .sort((a, b) => (b.lastBuild?.timestamp ?? 0) - (a.lastBuild?.timestamp ?? 0))
-    .slice(0, 20)
+  // An old cache or a failed lean read has no recentBuilds: the list comes from the jobs tree.
+  const recent = recentBuilds ?? recentFromJobs(jobs)
 
-  const makeStubJob = (fullName: string, url: string): JenkinsJob => {
+  const makeStubJob = (fullName: string, url: string, build?: JenkinsRecentBuild): JenkinsJob => {
     const existing = jobs.find((j) => j.fullName === fullName)
     if (existing) return existing
-    const parts = fullName.split('/')
-    const name = parts[parts.length - 1] ?? fullName
-    const folder = parts.length > 1 ? parts.slice(0, -1).join('/') : undefined
+    const shown = displayJobName(fullName).split('/')
+    const name = shown[shown.length - 1] ?? fullName
+    const folder = shown.length > 1 ? shown.slice(0, -1).join('/') : undefined
+    const building = build ? build.building : true
     return {
       fullName,
       name,
       ...(folder ? { folder } : {}),
-      color: 'blue_anime',
-      status: 'building',
-      building: true,
+      color: building ? 'blue_anime' : 'notbuilt',
+      status: building ? 'building' : (RESULT_STATUS[build?.result ?? ''] ?? 'not_built'),
+      building,
       url: url.replace(/\/\d+\/?$/, '/'),
       buildable: true,
       inQueue: false
@@ -2035,50 +2050,52 @@ function BuildsHistoryView({
 
       <Stack gap="xs">
         <Heading level={3}>Recent Builds</Heading>
-        {recentJobs.length === 0 ? (
+        <Text size="xs" tone="secondary">Latest build of each job, newest first</Text>
+        {recent.length === 0 ? (
           <EmptyState title="No build history" description="No recent builds found." />
         ) : (
-          recentJobs.map((job) => {
-            const last = job.lastBuild!
-            const { shortName, folder } = splitJobName(job.fullName)
+          recent.map((r) => {
+            const shownName = displayJobName(r.jobFullName)
+            const { shortName, folder } = splitJobName(shownName)
+            const stub = () => makeStubJob(r.jobFullName, r.url, r)
             return (
-              <Box key={`${job.fullName}#${last.number}`} border={true} background="card" radius="md" padding="sm">
+              <Box key={`${r.jobFullName}#${r.number}`} border={true} background="card" radius="md" padding="sm">
                 <Stack gap="xs">
                   <Row justify="between" align="center" gap="xs" wrap>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      tooltip={job.fullName}
-                      onPress={() => void openJobDetail(job)}
-                    >
+                    <Button size="xs" variant="ghost" tooltip={shownName} onPress={() => void openJobDetail(stub())}>
                       {compactText(shortName, 32)}
                     </Button>
-                    <Row gap="xs" align="center" wrap>
-                      {last.version && <Badge tone="neutral">{last.version}</Badge>}
-                      <Badge tone={statusTone(job.status)}>{`#${last.number} ${statusLabel(job.status)}`}</Badge>
-                    </Row>
+                    <Badge tone={statusTone(r.building ? 'building' : r.result)}>
+                      {`#${r.number} ${r.building ? 'Building' : r.result ?? 'Pending'}`}
+                    </Badge>
                   </Row>
                   {folder && (
-                    <Text size="xs" tone="secondary">
+                    <Text size="xs" muted>
                       {folder}
                     </Text>
                   )}
+                  {r.cause && (
+                    <Text size="xs" muted>
+                      {compactText(r.cause, 120)}
+                    </Text>
+                  )}
+                  {r.abortedBy && <Text size="xs" tone="danger">{`Aborted by ${compactText(r.abortedBy, 60)}`}</Text>}
                   <Row justify="between" align="center" gap="xs" wrap>
-                    <Text size="xs" tone="secondary">
-                      {`${last.building ? 'Running' : formatDuration(last.duration)} · ${formatRelativeTime(last.timestamp)}`}
+                    <Text size="xs" muted>
+                      {`${r.building ? 'Running' : formatDuration(r.duration)} · ${formatRelativeTime(r.timestamp)}`}
                     </Text>
                     <Row gap="xs">
                       <Button
                         size="xs"
                         variant="ghost"
                         onPress={() => {
-                          set(selectedJobAtom, job)
-                          void openConsoleLog(job.fullName, last.number)
+                          set(selectedJobAtom, stub())
+                          void openConsoleLog(r.jobFullName, r.number)
                         }}
                       >
                         Console
                       </Button>
-                      <Button size="xs" variant="outline" onPress={() => void openJobDetail(job)}>
+                      <Button size="xs" variant="outline" onPress={() => void openJobDetail(stub())}>
                         Open
                       </Button>
                     </Row>

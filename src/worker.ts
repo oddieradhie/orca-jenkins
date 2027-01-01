@@ -12,6 +12,7 @@ import type {
   JenkinsJobStatus,
   JenkinsParameterDef,
   JenkinsQueueItem,
+  JenkinsRecentBuild,
   JenkinsStageLog,
   JenkinsStageLogNode,
   JenkinsStageRun,
@@ -28,7 +29,9 @@ import {
   MAX_PARAMETERS,
   MAX_STAGE_NODES,
   MAX_STAGE_RUNS,
+  newestBuilds,
   positiveInt,
+  recentFromJobs,
   skipLeadingContinuation,
   trimIncompleteUtf8
 } from './insight'
@@ -42,6 +45,8 @@ const DEFAULT_POLL_INTERVAL_SEC = 30
 const MIN_POLL_INTERVAL_SEC = 10
 const MAX_POLL_INTERVAL_SEC = 3600
 const REQUEST_TIMEOUT_MS = 12000
+// The lean Recent Builds read; past this the dashboard loads from the jobs list.
+const LEAN_READ_TIMEOUT_MS = 10000
 const STAGE_LOG_DEADLINE_MS = 20000
 // Tests set `deadlineMs` to a short value; production keeps the default.
 export const stageLogLimits = { deadlineMs: STAGE_LOG_DEADLINE_MS }
@@ -71,10 +76,13 @@ type RawJenkinsBuild = {
   url?: string
   displayName?: string
   actions?: Array<{
-    causes?: Array<{ shortDescription?: string }>
+    _class?: string
+    causes?: RawCause[]
     parameters?: Array<{ name?: string; value?: unknown }>
   }>
 }
+
+type RawCause = { _class?: string; shortDescription?: string; userName?: string }
 
 type RawJenkinsJob = {
   name?: string
@@ -228,16 +236,38 @@ function extractVersionFromParams(params: Record<string, string>): string | unde
   return undefined
 }
 
-function normalizeBuild(raw: RawJenkinsBuild): JenkinsBuildSummary {
-  let cause: string | undefined
+// Start causes: the first that names a person, else the first one (timer, branch indexing, remote host).
+// Interruption causes never start a build; a user's cancel is read from them as `abortedBy`.
+const INTERRUPTED_ACTION = /InterruptedBuildAction/
+const INTERRUPTION_CAUSE = /CauseOfInterruption/
+const USER_INTERRUPTION_CAUSE = /CauseOfInterruption\$UserInterruption/
+const STARTED_BY_PERSON = /^Started by (?:user |.+? by )(.+)$/
+const ABORTED_BY_TEXT = /^Aborted by (.+)$/
+
+function nameOf(c: RawCause | undefined, pattern: RegExp): string | undefined {
+  const user = typeof c?.userName === 'string' ? c.userName.trim() : ''
+  if (user) return user
+  const text = typeof c?.shortDescription === 'string' ? c.shortDescription.trim() : ''
+  return pattern.exec(text)?.[1]?.trim() || undefined
+}
+
+export function normalizeBuild(raw: RawJenkinsBuild): JenkinsBuildSummary {
+  const starts: Array<{ text: string; person: boolean }> = []
+  let abortedBy: string | undefined
   const parameters: Record<string, string> = {}
   if (Array.isArray(raw.actions)) {
     for (const action of raw.actions) {
-      if (!cause && Array.isArray(action?.causes) && action.causes.length > 0) {
-        const desc = action.causes[0]?.shortDescription
-        if (typeof desc === 'string' && desc.trim()) {
-          cause = desc.trim()
+      const inInterruptedAction = INTERRUPTED_ACTION.test(action?._class ?? '')
+      for (const c of Array.isArray(action?.causes) ? action.causes : []) {
+        const cls = c?._class ?? ''
+        if (inInterruptedAction || INTERRUPTION_CAUSE.test(cls)) {
+          if (!abortedBy && raw.result === 'ABORTED' && USER_INTERRUPTION_CAUSE.test(cls)) {
+            abortedBy = nameOf(c, ABORTED_BY_TEXT)
+          }
+          continue
         }
+        const text = typeof c?.shortDescription === 'string' ? c.shortDescription.trim() : ''
+        if (text) starts.push({ text, person: Boolean(nameOf(c, STARTED_BY_PERSON)) })
       }
       if (Array.isArray(action?.parameters)) {
         for (const p of action.parameters) {
@@ -249,6 +279,7 @@ function normalizeBuild(raw: RawJenkinsBuild): JenkinsBuildSummary {
       }
     }
   }
+  const cause = (starts.find((c) => c.person) ?? starts[0])?.text
 
   const version = extractVersionFromParams(parameters)
   const hasParams = Object.keys(parameters).length > 0
@@ -263,9 +294,47 @@ function normalizeBuild(raw: RawJenkinsBuild): JenkinsBuildSummary {
     url: String(raw.url ?? ''),
     ...(typeof raw.displayName === 'string' && raw.displayName ? { displayName: raw.displayName } : {}),
     ...(cause ? { cause } : {}),
+    ...(abortedBy ? { abortedBy } : {}),
     ...(version ? { version } : {}),
     ...(hasParams ? { parameters } : {})
   }
+}
+
+// Six `jobs` levels for Recent Builds. Kept apart from the jobs tree, which stays at three levels.
+const LEAN_BUILD_LEAF =
+  'fullName,url,lastBuild[number,result,building,timestamp,duration,url,actions[_class,causes[_class,shortDescription,userName]]]'
+export function deepJobsTree(leaf: string, levels: number): string {
+  let inner = leaf
+  for (let i = 1; i < levels; i++) inner = `${leaf},jobs[${inner}]`
+  return `jobs[${inner}]`
+}
+
+// The latest build of every job at any depth the lean read returned, newest first.
+export function recentFromRawJobs(rawJobs: RawJenkinsJob[]): JenkinsRecentBuild[] {
+  const rows: JenkinsRecentBuild[] = []
+  const walk = (items: RawJenkinsJob[]) => {
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      const fullName = String(item.fullName ?? item.name ?? '')
+      if (item.lastBuild && fullName) {
+        const b = normalizeBuild(item.lastBuild)
+        rows.push({
+          jobFullName: fullName,
+          url: b.url || String(item.url ?? ''),
+          number: b.number,
+          result: b.result,
+          building: b.building,
+          timestamp: b.timestamp,
+          duration: b.duration,
+          ...(b.cause ? { cause: b.cause } : {}),
+          ...(b.abortedBy ? { abortedBy: b.abortedBy } : {})
+        })
+      }
+      if (Array.isArray(item.jobs)) walk(item.jobs)
+    }
+  }
+  walk(rawJobs)
+  return newestBuilds(rows)
 }
 
 export function flattenJobs(
@@ -451,6 +520,15 @@ async function jenkinsJson<T>(
 
 // jenkinsFetch clears its timer before the body is read. This one covers the body too,
 // so a hanging body cannot hang a poll.
+// Resolves to null on failure or after `ms`, even if the request ignores its abort signal.
+function boundedRead<T>(read: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const limit = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms)
+  })
+  return Promise.race([read.catch(() => null), limit]).finally(() => clearTimeout(timer))
+}
+
 async function withTimeout<T>(
   parent: AbortSignal | undefined,
   run: (signal: AbortSignal) => Promise<T>,
@@ -874,14 +952,17 @@ export async function fetchDashboard(
   const jobFields =
     'name,fullName,url,color,buildable,inQueue,healthReport[score],lastBuild[number,result,building,timestamp,duration,estimatedDuration,url,displayName,actions[parameters[name,value]]]'
   const tree = `jobs[${jobFields},jobs[${jobFields},jobs[${jobFields}]]]`
-  const jobsEndpoint = config.viewName
-    ? `/view/${encodeURIComponent(config.viewName)}/api/json?tree=${encodeURIComponent(tree)}`
-    : `/api/json?tree=${encodeURIComponent(tree)}`
+  const rootEndpoint = (t: string) =>
+    config.viewName
+      ? `/view/${encodeURIComponent(config.viewName)}/api/json?tree=${encodeURIComponent(t)}`
+      : `/api/json?tree=${encodeURIComponent(t)}`
+  const jobsEndpoint = rootEndpoint(tree)
+  const leanEndpoint = rootEndpoint(deepJobsTree(LEAN_BUILD_LEAF, 6))
 
   const startedAt = Date.now()
 
   try {
-    const [jobsRes, queueRes, computerRes, favorites] = await Promise.all([
+    const [jobsRes, queueRes, computerRes, favorites, leanRes] = await Promise.all([
       jenkinsJson<{ jobs?: RawJenkinsJob[] }>(config, jobsEndpoint, signal),
       jenkinsJson<{ items?: RawJenkinsQueueItem[] }>(
         config,
@@ -893,10 +974,16 @@ export async function fetchDashboard(
         '/computer/api/json?tree=busyExecutors,totalExecutors,computer[displayName,executors[currentExecutable[url,fullDisplayName,number,timestamp,estimatedDuration]],oneOffExecutors[currentExecutable[url,fullDisplayName,number,timestamp,estimatedDuration]]]',
         signal
       ).catch(() => ({ busyExecutors: 0, totalExecutors: 0, computer: [] })),
-      readFavorites(orca)
+      readFavorites(orca),
+      // A failed or slow lean read does not fail the dashboard; the main request's abort still applies.
+      boundedRead(
+        withTimeout(signal, (s) => jenkinsJson<{ jobs?: RawJenkinsJob[] }>(config, leanEndpoint, s), LEAN_READ_TIMEOUT_MS),
+        LEAN_READ_TIMEOUT_MS
+      )
     ])
 
     const jobs = flattenJobs(jobsRes.jobs ?? [], favorites).sort(compareJobs)
+    const recentBuilds = leanRes ? recentFromRawJobs(leanRes.jobs ?? []) : recentFromJobs(jobs)
 
     const queue: JenkinsQueueItem[] = (queueRes.items ?? []).map((item) => {
       const rawBuildNum = item.executable?.number ?? item.task?.nextBuildNumber
@@ -929,6 +1016,7 @@ export async function fetchDashboard(
       jobs,
       queue,
       activeBuilds,
+      recentBuilds,
       executors,
       counts,
       fetchedAt: Date.now(),
@@ -1189,7 +1277,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     try {
       const tree =
-        'name,fullName,url,color,buildable,inQueue,healthReport[score],property[parameterDefinitions[name,type,description,defaultParameterValue[value],choices]],builds[number,result,building,timestamp,duration,estimatedDuration,url,displayName,actions[causes[shortDescription],parameters[name,value]]]{0,20}'
+        'name,fullName,url,color,buildable,inQueue,healthReport[score],property[parameterDefinitions[name,type,description,defaultParameterValue[value],choices]],builds[number,result,building,timestamp,duration,estimatedDuration,url,displayName,actions[_class,causes[_class,shortDescription,userName],parameters[name,value]]]{0,20}'
       const raw = await jenkinsJson<
         RawJenkinsJob & {
           property?: Array<{ parameterDefinitions?: RawJenkinsParameterDef[] }>

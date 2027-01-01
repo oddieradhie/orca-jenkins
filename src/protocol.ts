@@ -25,6 +25,8 @@ export type JenkinsBuildSummary = {
   url: string
   displayName?: string
   cause?: string
+  // Set only for a user's cancel (an ABORTED build).
+  abortedBy?: string
   version?: string
   parameters?: Record<string, string>
 }
@@ -99,8 +101,23 @@ export type JenkinsConfigSummary = {
   viewName: string
 }
 
+// The latest build of one job, for Recent Builds. Fields only; no userId or e-mail.
+export type JenkinsRecentBuild = {
+  jobFullName: string
+  url: string
+  number: number
+  result: string | null
+  building: boolean
+  timestamp: number
+  duration: number
+  cause?: string
+  abortedBy?: string
+}
+
 export type JenkinsDashboardData = {
   jobs: JenkinsJob[]
+  // Missing in an old cache or when the lean read failed; the panel then builds the list from `jobs`.
+  recentBuilds?: JenkinsRecentBuild[]
   queue: JenkinsQueueItem[]
   activeBuilds: JenkinsActiveBuild[]
   executors: JenkinsExecutorSummary

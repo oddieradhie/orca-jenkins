@@ -1,6 +1,6 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
-import type { JenkinsDashboardData, JenkinsJob } from './protocol'
+import type { JenkinsDashboardData, JenkinsJob, JenkinsRecentBuild } from './protocol'
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const now = Date.now()
@@ -604,5 +604,101 @@ test('opening and closing Jenkins Settings keeps the search field and the filter
   p.rerender()
   const filtered = JSON.stringify(p.tree()).includes('matching')
   assert.ok(fieldAndFilterAgree(p.valueOf({ type: 'Input', label: 'Search log' }), filtered), 'the field and the filter agree after Settings')
+  p.unmount()
+})
+
+// Recent Builds (synthetic names only).
+const recentRow = (over: Partial<JenkinsRecentBuild> = {}): JenkinsRecentBuild => ({
+  jobFullName: 'demo/app',
+  url: 'https://jenkins.example.invalid/job/demo/job/app/12/',
+  number: 12,
+  result: 'SUCCESS',
+  building: false,
+  timestamp: now - 60000,
+  duration: 9000,
+  ...over
+})
+const recentHost = (recent: JenkinsRecentBuild[] | undefined, extra: Record<string, unknown> = {}) =>
+  mockHost({
+    requests: {
+      'jenkins.dashboard': { ...dashboard, jobs: [], ...(recent === undefined ? {} : { recentBuilds: recent }) },
+      ...extra
+    }
+  })
+
+test('Recent Builds shows who started a build and who cancelled it', async () => {
+  const p = await mount(panel, {
+    host: recentHost([
+      recentRow({ result: 'ABORTED', cause: 'Started by GitLab push by Sam Example', abortedBy: 'Alex Example' })
+    ])
+  })
+  const shown = JSON.stringify(p.tree())
+  assert.ok(shown.includes('Started by GitLab push by Sam Example'), 'the starter is shown')
+  assert.ok(shown.includes('Aborted by Alex Example'), 'the canceller is shown')
+  p.unmount()
+})
+
+test('a Recent Builds row for a job not in the jobs list opens with its decoded name, raw request, and the log', async () => {
+  const seen: string[] = []
+  const p = await mount(panel, {
+    host: recentHost([recentRow({ jobFullName: 'group%2Frepo', number: 5 })], {
+      'jenkins.jobDetail': (input: { fullName: string }) => {
+        seen.push(`detail:${input.fullName}`)
+        return { job: { ...job, fullName: input.fullName, name: 'repo' }, builds: [], parameters: [] }
+      },
+      'jenkins.consoleLog': (input: { fullName: string; buildNumber: number }) => {
+        seen.push(`log:${input.fullName}`)
+        return { fullName: input.fullName, buildNumber: input.buildNumber, text: 'ok\n', hasMore: false, textSize: 3, building: false, result: 'SUCCESS' }
+      }
+    })
+  })
+  const shown = JSON.stringify(p.tree())
+  assert.ok(shown.includes('repo'), 'the decoded short name is shown')
+  assert.ok(!shown.includes('%2F'), 'the encoded name is not shown')
+
+  await p.press({ type: 'Button', text: 'Console' })
+  assert.ok(seen.includes('log:group%2Frepo'), 'the console log asks for the raw name')
+  await p.press({ type: 'Button', text: '← Back to Job' })
+  assert.ok(seen.includes('detail:group%2Frepo'), 'the job detail asks for the raw name')
+  p.unmount()
+})
+
+test('a job opened from Recent Builds shows the build status while its detail loads, not Building', async () => {
+  const p = await mount(panel, {
+    host: recentHost([recentRow({ jobFullName: 'demo/app', result: 'FAILURE', number: 9 })], {
+      'jenkins.jobDetail': () => new Promise((resolve) => setTimeout(() => resolve({ job, builds: [], parameters: [] }), 600))
+    })
+  })
+  const opening = p.press({ type: 'Button', text: 'app' })
+  await sleep(100)
+  const shown = JSON.stringify(p.tree())
+  assert.ok(!shown.includes('Building'), 'the stub does not claim the build is running')
+  await opening
+  p.unmount()
+})
+
+test('an old cache without recentBuilds still draws Recent Builds from the jobs list', async () => {
+  const p = await mount(panel, { host: recentHost(undefined, {}) })
+  p.rerender()
+  const shown = JSON.stringify(p.tree())
+  assert.ok(shown.includes('Recent Builds'), 'the section is drawn')
+  p.unmount()
+})
+
+test('a long Recent Builds name is cut at 32 characters like the other rows', async () => {
+  const long = `team/${'x'.repeat(80)}`
+  const p = await mount(panel, { host: recentHost([recentRow({ jobFullName: long })]) })
+  const shown = JSON.stringify(p.tree())
+  // The full name stays in the tooltip prop only; the drawn text is cut to 32 characters.
+  const texts: string[] = []
+  const walk = (node: unknown): void => {
+    if (typeof node === 'string') texts.push(node)
+    else if (Array.isArray(node)) node.forEach(walk)
+    else if (node && typeof node === 'object' && 'children' in node) walk((node as { children: unknown }).children)
+  }
+  walk(p.tree())
+  assert.ok(texts.includes(`${'x'.repeat(31)}…`), 'the label is cut with an ellipsis')
+  assert.ok(texts.every((t) => !t.includes('x'.repeat(32))), 'no drawn text is longer than 32 characters')
+  assert.ok(shown.includes('"tooltip"'), 'the full name stays in the tooltip')
   p.unmount()
 })
