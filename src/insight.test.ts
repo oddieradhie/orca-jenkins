@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import {
   appendLogText,
+  boundLogText,
   artifactHref,
   logHtmlToText,
   matchLogLines,
@@ -264,4 +265,17 @@ test('polling stops when the build ends, and never overlaps a poll in flight', a
   assert.equal(h.timers.length, 0, 'no more polling after the build ended')
   h.follower.resumeIfVisible()
   assert.equal(h.timers.length, 0)
+})
+
+test('boundLogText keeps the largest tail that fits, not a fraction of the limit', () => {
+  const limit = 400 * 1024
+  const json = (t: string) => new TextEncoder().encode(JSON.stringify(t)).length
+  const line = 'plain log line with no escapes, just words 0123456789\n'
+  const plain = line.repeat(Math.ceil((420 * 1024) / line.length))
+  const bounded = boundLogText(plain, limit)
+  assert.equal(bounded.trimmed, true)
+  assert.ok(json(bounded.text) <= limit, 'never above the limit')
+  assert.ok(json(bounded.text) >= limit * 0.9, `keeps ${json(bounded.text)} of ${limit} bytes`)
+  assert.ok(bounded.text.endsWith(line), 'keeps the end of the log')
+  assert.ok(boundLogText('short', limit).text === 'short' && !boundLogText('short', limit).trimmed)
 })

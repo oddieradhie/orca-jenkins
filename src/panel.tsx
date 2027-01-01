@@ -106,7 +106,6 @@ const paramValuesAtom = atom<Record<string, string | boolean>>({})
 const consoleLogAtom = atom<JenkinsConsoleLog | null>(null)
 const consoleLoadingAtom = atom<boolean>(false)
 const logSearchAtom = atom<string>('')
-const logSearchInputAtom = atom<string>('')
 const SEARCH_DEBOUNCE_MS = 250
 const STAGE_MAX_DELAY_MS = 30000
 let searchTimer: ReturnType<typeof setTimeout> | null = null
@@ -122,7 +121,15 @@ const stageLogAtom = atom<{
   stageName: string
   log: JenkinsStageLog | null
 } | null>(null)
-type BuildDetailState = { loading: boolean; detail: JenkinsBuildDetail | null; error?: string }
+type BuildDetailState = {
+  loading: boolean
+  detail: JenkinsBuildDetail | null
+  error?: string
+  // Whether the build was still running when its detail was loaded.
+  building?: boolean
+}
+// Details sections the person has open, by `${fullName}#${buildNumber}`.
+const openDetailKeys = new Set<string>()
 const buildDetailsAtom = atom<Record<string, BuildDetailState>>({})
 
 // Live log and stage refresh run outside render. Neither sends requests while the panel is hidden.
@@ -249,13 +256,34 @@ function incrementVersion(version: string): string {
   return `${prefix}${padded}${suffix}`
 }
 
+// Keeps the details of finished builds. Running builds reload when their Details section is open.
+function pruneBuildDetails(fullName: string, detail: JenkinsJobDetail): void {
+  const prefix = `${fullName}#`
+  const finished = new Set(detail.builds.filter((b) => !b.building).map((b) => `${prefix}${b.number}`))
+  const kept: Record<string, BuildDetailState> = {}
+  for (const [key, st] of Object.entries(read(buildDetailsAtom))) {
+    if (finished.has(key) && st.detail && st.building === false) kept[key] = st
+  }
+  set(buildDetailsAtom, kept)
+  for (const key of openDetailKeys) {
+    if (!key.startsWith(prefix) || key in kept) continue
+    const number = Number(key.slice(prefix.length))
+    const build = detail.builds.find((b) => b.number === number)
+    if (build) void loadBuildDetail(fullName, number, build.building)
+  }
+}
+
 async function openJobDetail(job: JenkinsJob): Promise<void> {
+  const sameJob = read(selectedJobAtom)?.fullName === job.fullName
   set(selectedJobAtom, job)
   closeLiveLog()
   stopStageRefresh()
   set(stagesAtom, null)
   closeStageLog()
-  set(buildDetailsAtom, {})
+  if (!sameJob) {
+    set(buildDetailsAtom, {})
+    openDetailKeys.clear()
+  }
   detailGen += 1
   const gen = detailGen
   set(showParamsFormAtom, false)
@@ -266,6 +294,7 @@ async function openJobDetail(job: JenkinsJob): Promise<void> {
     // A reply for a job the person has already left is dropped.
     if (isAborted() || gen !== detailGen) return
     set(jobDetailAtom, detail)
+    pruneBuildDetails(job.fullName, detail)
 
     const initialParams: Record<string, string | boolean> = {}
     for (const p of detail.parameters) {
@@ -334,18 +363,17 @@ function leaveJobDetail(): void {
   set(stagesAtom, null)
   closeStageLog()
   set(buildDetailsAtom, {})
+  openDetailKeys.clear()
 }
 
 // Log search: the input is immediate, the filter waits until typing pauses.
 function resetLogSearch(): void {
   if (searchTimer !== null) clearTimeout(searchTimer)
   searchTimer = null
-  set(logSearchInputAtom, '')
   set(logSearchAtom, '')
 }
 
 function setLogSearch(value: string): void {
-  set(logSearchInputAtom, value)
   if (searchTimer !== null) clearTimeout(searchTimer)
   searchTimer = setTimeout(() => {
     searchTimer = null
@@ -434,7 +462,7 @@ function scheduleStages(fullName: string, ms: number): void {
 async function refreshJobFlags(fullName: string, gen: number): Promise<void> {
   try {
     const detail = await plugin.request('jenkins.jobDetail', { fullName })
-    if (isAborted() || gen !== detailGen) return
+    if (isAborted() || gen !== detailGen || detail.error) return
     set(jobDetailAtom, detail)
   } catch {
     // The stage loop keeps its state; the next refresh tries again.
@@ -520,21 +548,21 @@ async function openStageLog(fullName: string, buildNumber: number, stageId: stri
   }
 }
 
-async function loadBuildDetail(fullName: string, buildNumber: number): Promise<void> {
+async function loadBuildDetail(fullName: string, buildNumber: number, building: boolean): Promise<void> {
   const key = `${fullName}#${buildNumber}`
   const gen = detailGen
   const prev = read(buildDetailsAtom)[key]
   if (prev?.loading || prev?.detail) return
-  set(buildDetailsAtom, { ...read(buildDetailsAtom), [key]: { loading: true, detail: null } })
+  set(buildDetailsAtom, { ...read(buildDetailsAtom), [key]: { loading: true, detail: null, building } })
   try {
     const detail = await plugin.request('jenkins.buildDetail', { fullName, buildNumber })
     if (isAborted() || gen !== detailGen) return
-    set(buildDetailsAtom, { ...read(buildDetailsAtom), [key]: { loading: false, detail } })
+    set(buildDetailsAtom, { ...read(buildDetailsAtom), [key]: { loading: false, detail, building } })
   } catch (err) {
     if (isAborted() || gen !== detailGen) return
     set(buildDetailsAtom, {
       ...read(buildDetailsAtom),
-      [key]: { loading: false, detail: null, error: err instanceof Error ? err.message : String(err) }
+      [key]: { loading: false, detail: null, building, error: err instanceof Error ? err.message : String(err) }
     })
   }
 }
@@ -892,7 +920,6 @@ function ConsoleLogView({
   const loading = read(consoleLoadingAtom)
   const busy = read(busyActionAtom)
   const query = read(logSearchAtom)
-  const typed = read(logSearchInputAtom)
   resumeLiveLog()
   const text = formatConsoleOutput(log.text)
   const search = query ? matchLogLines(text, query) : null
@@ -979,7 +1006,8 @@ function ConsoleLogView({
         labelHidden={true}
         placeholder="Search log"
         type="search"
-        value={typed}
+        key={`${job.fullName}#${log.buildNumber}`}
+        defaultValue=""
         onChange={(v) => setLogSearch(v)}
       />
       {search && (
@@ -1200,7 +1228,13 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
                   title="Details"
                   description="Commits, parameters, artifacts"
                   onChange={(open) => {
-                    if (open) void loadBuildDetail(activeJob.fullName, b.number)
+                    const key = `${activeJob.fullName}#${b.number}`
+                    if (!open) {
+                      openDetailKeys.delete(key)
+                      return
+                    }
+                    openDetailKeys.add(key)
+                    void loadBuildDetail(activeJob.fullName, b.number, b.building)
                   }}
                 >
                   <BuildDetailView fullName={activeJob.fullName} buildNumber={b.number} />

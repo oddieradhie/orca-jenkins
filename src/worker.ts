@@ -43,6 +43,13 @@ const MIN_POLL_INTERVAL_SEC = 10
 const MAX_POLL_INTERVAL_SEC = 3600
 const REQUEST_TIMEOUT_MS = 12000
 const STAGE_LOG_DEADLINE_MS = 20000
+// Tests set `deadlineMs` to a short value; production keeps the default.
+export const stageLogLimits = { deadlineMs: STAGE_LOG_DEADLINE_MS }
+// The host refuses a panel with a text over 16384 characters, so Jenkins names, values and errors are cut here.
+const DISPLAY_TEXT_CHARS = 2000
+export function displayText(text: string): string {
+  return text.length > DISPLAY_TEXT_CHARS ? `${text.slice(0, DISPLAY_TEXT_CHARS)}… (cut)` : text
+}
 // Text part of one console answer (JSON-encoded). The panel result limit is 1 MiB; keep well under it.
 const LOG_ANSWER_TEXT_JSON_BYTES = 400 * 1024
 
@@ -126,8 +133,8 @@ function cleanJson<T>(value: T): T {
 }
 
 function errorMessage(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message
-  return String(err)
+  if (err instanceof Error && err.message) return displayText(err.message)
+  return displayText(String(err))
 }
 
 function normalizeUrl(url: string): string {
@@ -559,14 +566,14 @@ export function normalizeStageRuns(raw: unknown): JenkinsStageRun[] {
     const stages = Array.isArray(r.stages) ? r.stages.filter(isObject) : []
     runs.push({
       buildNumber,
-      name: String(r.name ?? ''),
+      name: displayText(String(r.name ?? '')),
       status: String(r.status ?? 'UNKNOWN'),
       durationMillis: Number(r.durationMillis) || 0,
       stages: stages.map((stage) => {
         const s = stage as RawStage
         return {
           id: String(s.id ?? ''),
-          name: String(s.name ?? ''),
+          name: displayText(String(s.name ?? '')),
           status: String(s.status ?? 'UNKNOWN'),
           startTimeMillis: Number(s.startTimeMillis) || 0,
           durationMillis: Number(s.durationMillis) || 0
@@ -604,19 +611,20 @@ export function normalizeBuildDetail(
   const commits = changes.slice(0, MAX_COMMITS).map((c) => ({
     id: c.commitId.slice(0, 8),
     message: String(c.msg ?? '').split('\n')[0]?.trim().slice(0, 200) ?? '',
-    author: String(c.author?.fullName ?? '')
+    author: displayText(String(c.author?.fullName ?? ''))
   }))
 
   const params: JenkinsBuildDetail['parameters'] = []
   for (const action of raw.actions ?? []) {
     for (const p of Array.isArray(action?.parameters) ? action.parameters : []) {
       if (typeof p?.name !== 'string' || p.name === '') continue
+      const name = displayText(p.name)
       const v = p.value
       // A value that is not a plain scalar (password parameters) is shown as hidden, never guessed.
       if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
-        params.push({ name: p.name, value: String(v), hidden: false })
+        params.push({ name, value: displayText(String(v)), hidden: false })
       } else {
-        params.push({ name: p.name, hidden: true })
+        params.push({ name, hidden: true })
       }
     }
   }
@@ -625,7 +633,7 @@ export function normalizeBuildDetail(
   for (const a of raw.artifacts ?? []) {
     const rel = typeof a?.relativePath === 'string' ? a.relativePath : ''
     const href = rel ? artifactHref(base.jenkinsUrl, base.buildPath, rel) : null
-    if (href) artifacts.push({ name: String(a?.fileName || rel), href })
+    if (href) artifacts.push({ name: displayText(String(a?.fileName || rel)), href })
   }
 
   return {
@@ -1348,7 +1356,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!isConfigured(config) || !path) return fail('Jenkins is not configured.')
 
     // One deadline for the whole answer, below the panel's 30 s request limit.
-    const deadline = Date.now() + STAGE_LOG_DEADLINE_MS
+    const deadline = Date.now() + stageLogLimits.deadlineMs
     const remaining = () => Math.max(0, deadline - Date.now())
     const buildPath = `${path}/${build}`
     try {
@@ -1360,12 +1368,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       )
       const flowNodes = (Array.isArray(described.stageFlowNodes) ? described.stageFlowNodes : [])
         .filter(isObject)
-        .map((n) => ({ id: positiveInt(n.id), name: String(n.name ?? ''), status: String(n.status ?? 'UNKNOWN') }))
+        .map((n) => ({
+          id: positiveInt(n.id),
+          name: displayText(String(n.name ?? '')),
+          status: String(n.status ?? 'UNKNOWN')
+        }))
         .filter((n): n is { id: number; name: string; status: string } => n.id !== null)
 
-      // The last steps are the ones that failed; read them in order, one at a time.
-      const nodes: JenkinsStageLogNode[] = []
-      for (const node of flowNodes.slice(-MAX_STAGE_NODES)) {
+      // The last steps are the ones that matter: read the newest first, so the deadline cuts the oldest.
+      const read: JenkinsStageLogNode[] = []
+      for (const node of flowNodes.slice(-MAX_STAGE_NODES).reverse()) {
         if (signal?.aborted || remaining() <= 0) break
         try {
           const log = await withTimeout(
@@ -1374,7 +1386,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               jenkinsJson<{ text?: unknown; hasMore?: unknown }>(config, `${buildPath}/execution/node/${node.id}/wfapi/log`, s),
             Math.min(REQUEST_TIMEOUT_MS, remaining())
           )
-          nodes.push({
+          read.push({
             id: String(node.id),
             name: node.name,
             status: node.status,
@@ -1382,9 +1394,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             hasMore: log.hasMore === true
           })
         } catch (err) {
-          nodes.push({ id: String(node.id), name: node.name, status: node.status, text: '', hasMore: false, error: errorMessage(err) })
+          // A read that ran into the deadline is not shown; the step counts as not read.
+          if (remaining() <= 0) break
+          read.push({ id: String(node.id), name: node.name, status: node.status, text: '', hasMore: false, error: errorMessage(err) })
         }
       }
+      const nodes = read.reverse()
       return cleanJson({
         fullName,
         buildNumber: build,

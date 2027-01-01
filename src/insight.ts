@@ -82,9 +82,15 @@ export function boundLogText(text: string, maxJsonBytes: number): { text: string
   const enc = new TextEncoder()
   const jsonBytes = (t: string) => enc.encode(JSON.stringify(t)).length
   if (jsonBytes(text) <= maxJsonBytes) return { text, trimmed: false }
-  // Start from a size where even the worst case (6 bytes per \u escape) fits, then shrink if needed.
-  let tail = text.slice(text.length - Math.min(text.length, Math.floor(maxJsonBytes / 6)))
-  while (jsonBytes(tail) > maxJsonBytes) tail = tail.slice(Math.ceil(tail.length * 0.2))
+  // Smallest start index whose tail fits: the JSON size of a tail only shrinks as the start moves on.
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (jsonBytes(text.slice(mid)) <= maxJsonBytes) hi = mid
+    else lo = mid + 1
+  }
+  let tail = text.slice(lo)
   const nl = tail.indexOf('\n')
   if (nl >= 0 && nl < tail.length - 1) tail = tail.slice(nl + 1)
   const code = tail.charCodeAt(0)

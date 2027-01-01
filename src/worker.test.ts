@@ -2,6 +2,7 @@ import { afterEach, assert, mockHost, mount, mountWorker, test, type TestWorker 
 import * as panel from './panel'
 import type { JenkinsConsoleLog, JenkinsDashboardData, JenkinsJobDetail } from './protocol'
 import * as main from './worker'
+import { stageLogLimits } from './worker'
 
 const originalFetch = globalThis.fetch
 let activeWorker: TestWorker | undefined
@@ -833,4 +834,59 @@ test('a log answer stays under 512 KiB of JSON, even for a 3 MB log full of quot
   assert.equal(grown.skipped, true, 'the answer says that output was skipped')
   assert.equal(grown.textSize, new TextEncoder().encode(state.file).length)
   assert.ok(grown.text.endsWith(line))
+  assert.ok(json(first.text) >= 0.9 * 400 * 1024, `first answer keeps ${json(first.text)} bytes of text, not a fraction of the cap`)
+})
+
+test('Jenkins text over 2000 characters is cut and marked, so the host never refuses the panel', async () => {
+  const long = 'x'.repeat(20000)
+  globalThis.fetch = (async (url: unknown) => {
+    const u = String(url)
+    if (u.includes('/job/pipeline-app/42/api/json')) {
+      return jsonResp(200, {
+        changeSet: { items: [{ commitId: 'abcdef123456', msg: 'fix', author: { fullName: long } }] },
+        actions: [{ parameters: [{ name: long, value: long }] }],
+        artifacts: [{ fileName: long, relativePath: 'out/report.txt' }]
+      })
+    }
+    return defaultRoute()
+  }) as typeof fetch
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+
+  const detail = await activeWorker.request('jenkins.buildDetail', { fullName: 'pipeline-app', buildNumber: 42 })
+  const marked = (t: string) => t.length <= 2000 + '… (cut)'.length && t.endsWith('… (cut)')
+  assert.ok(marked(detail.commits[0]?.author ?? ''), 'commit author is cut')
+  assert.ok(marked(detail.parameters[0]?.name ?? ''), 'parameter name is cut')
+  assert.ok(marked(detail.parameters[0]?.value ?? ''), 'parameter value is cut')
+  assert.ok(marked(detail.artifacts[0]?.name ?? ''), 'artifact name is cut')
+  assert.equal(detail.commits[0]?.message, 'fix', 'short text is kept as it is')
+})
+
+test('stage log deadline: the newest steps are read first, and the answer keeps their order', async () => {
+  const nodes = Array.from({ length: 12 }, (_, i) => ({ id: String(20 + i), name: `step ${i}`, status: 'SUCCESS' }))
+  const readNodes: string[] = []
+  globalThis.fetch = (async (url: unknown) => {
+    const u = String(url)
+    if (u.includes('/42/execution/node/7/wfapi/describe')) return jsonResp(200, { stageFlowNodes: nodes })
+    const m = /\/execution\/node\/(\d+)\/wfapi\/log/.exec(u)
+    if (m) {
+      readNodes.push(m[1] ?? '')
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      return jsonResp(200, { text: `step ${m[1]}`, hasMore: false })
+    }
+    return defaultRoute()
+  }) as typeof fetch
+  stageLogLimits.deadlineMs = 250
+  try {
+    activeWorker = await mountWorker(main, { host: jenkinsHost() })
+    const log = await activeWorker.request('jenkins.stageLog', { fullName: 'pipeline-app', buildNumber: 42, stageId: '7' })
+    assert.equal(readNodes[0], '31', 'the newest step is read first')
+    assert.ok(!readNodes.includes('22') || readNodes.indexOf('22') > readNodes.indexOf('31'))
+    assert.ok(log.nodes.length >= 2 && log.nodes.length < 10, `read ${log.nodes.length} steps before the deadline`)
+    const ids = log.nodes.map((n) => Number(n.id))
+    assert.deepEqual(ids, [...ids].sort((a, b) => a - b), 'the answer is in step order')
+    assert.equal(ids.at(-1), 31, 'the newest step is kept')
+    assert.equal(log.nodesHidden, 12 - log.nodes.length, 'steps not read are counted')
+  } finally {
+    stageLogLimits.deadlineMs = 20000
+  }
 })

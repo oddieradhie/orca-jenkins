@@ -292,3 +292,271 @@ test('a late stage-log reply for a stage that is no longer open is ignored', asy
   assert.ok(!JSON.stringify(p.tree()).includes('OLD STAGE OUTPUT'), 'a reply for a closed stage is not drawn')
   p.unmount()
 })
+
+const old42 = { number: 42, result: 'SUCCESS', building: false, timestamp: now - 60000, duration: 9000, url: '' }
+const stagesWith = (stageName: string, status = 'SUCCESS') => ({
+  fullName: 'pipeline-app',
+  runs: [
+    {
+      buildNumber: 42,
+      name: '#42',
+      status,
+      durationMillis: 0,
+      stages: [{ id: '7', name: stageName, status, startTimeMillis: 0, durationMillis: 0 }]
+    }
+  ]
+})
+const buildBody = (commit: string, buildNumber = 42) => ({
+  fullName: 'pipeline-app',
+  buildNumber,
+  url: 'https://jenkins.example.invalid/job/pipeline-app/',
+  commits: [{ id: 'abcdef12', message: commit, author: 'Demo Dev' }],
+  commitsHidden: 0,
+  parameters: [],
+  parametersHidden: 0,
+  artifacts: [],
+  artifactsHidden: 0
+})
+
+test('a failed job refresh while a build is queued keeps the recent builds', async () => {
+  let detailCalls = 0
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.jobDetail': () => {
+        detailCalls += 1
+        return detailCalls === 1
+          ? { job: { ...job, inQueue: true }, builds: [old42], parameters: [] }
+          : { job, builds: [], parameters: [], error: 'Jenkins API error (500)' }
+      },
+      'jenkins.stages': () => stagesWith('Compile')
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await sleep(200)
+  p.rerender()
+  assert.ok(detailCalls >= 2, 'the job flags were reloaded')
+  assert.ok(JSON.stringify(p.tree()).includes('Recent Builds'), 'recent builds stay when the reload fails')
+  p.unmount()
+})
+
+test('the log search waits for typing to pause, and a new log opens with an empty search', async () => {
+  const lines = Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n') + '\n'
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.consoleLog': { fullName: 'pipeline-app', buildNumber: 42, text: lines, hasMore: false, textSize: lines.length, building: false, result: 'SUCCESS' }
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await p.press({ type: 'Button', text: 'Console' })
+  await p.type({ type: 'Input', label: 'Search log' }, 'line 1')
+  await sleep(350)
+  p.rerender()
+  assert.ok(JSON.stringify(p.tree()).includes('matching'), 'the filter applies once typing pauses')
+
+  await p.press({ type: 'Button', text: '← Back to Job' })
+  await p.press({ type: 'Button', text: 'Console' })
+  p.rerender()
+  assert.ok(!JSON.stringify(p.tree()).includes('matching'), 'another log opens with an empty search')
+  p.unmount()
+})
+
+test('Refresh Job keeps the open details of a finished build', async () => {
+  let buildCalls = 0
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.jobDetail': { job, builds: [old42], parameters: [] },
+      'jenkins.buildDetail': () => {
+        buildCalls += 1
+        return buildBody('fix deploy')
+      }
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await p.toggle({ type: 'Collapsible', label: 'Details' })
+  assert.equal(buildCalls, 1)
+  await p.press({ type: 'IconButton', label: 'Refresh Job' })
+  await sleep(100)
+  p.rerender()
+  const shown = JSON.stringify(p.tree())
+  assert.ok(shown.includes('fix deploy'), 'the details are still shown')
+  assert.ok(!shown.includes('Loading build details'), 'no endless spinner')
+  assert.equal(buildCalls, 1, 'a finished build is not loaded again')
+  p.unmount()
+})
+
+test('Refresh Job reloads the open details of a build that was still running', async () => {
+  let buildCalls = 0
+  const running = { ...old42, number: 43, result: null, building: true }
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.jobDetail': { job, builds: [running], parameters: [] },
+      'jenkins.buildDetail': () => {
+        buildCalls += 1
+        return buildBody(`commit ${buildCalls}`, 43)
+      }
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await p.toggle({ type: 'Collapsible', label: 'Details' })
+  await p.press({ type: 'IconButton', label: 'Refresh Job' })
+  await sleep(100)
+  p.rerender()
+  const shown = JSON.stringify(p.tree())
+  assert.equal(buildCalls, 2, 'the running build loads again')
+  assert.ok(shown.includes('commit 2'), 'the fresh details are shown')
+  p.unmount()
+})
+
+test('a hidden job view resumes its stage refresh when it is shown again', async () => {
+  let stageCalls = 0
+  const p = await mount(panel, { host: wiringHost({ 'jenkins.stages': runningStages(() => (stageCalls += 1)) }) })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  p.setVisible(false)
+  await sleep(5400)
+  const before = stageCalls
+  p.setVisible(true)
+  await sleep(200)
+  assert.ok(stageCalls > before, 'showing the panel again restarts the stage refresh')
+  p.unmount()
+})
+
+// Requests reach the host one at a time, and a press waits for requests in flight. So Back and the new
+// visit are pressed without waiting, and the screen is read between the stale reply (600 ms) and the
+// fresh one (900 ms).
+test('a stage reply from an earlier visit is not drawn when the job is opened again', async () => {
+  let calls = 0
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.stages': () => {
+        calls += 1
+        if (calls === 1) return new Promise((resolve) => setTimeout(() => resolve(stagesWith('STALE stage')), 600))
+        return new Promise((resolve) => setTimeout(() => resolve(stagesWith('FRESH stage')), 300))
+      }
+    })
+  })
+  const firstVisit = p.press({ type: 'Button', text: 'pipeline-app' })
+  await sleep(50)
+  const back = p.press({ type: 'Button', text: '← Back' })
+  await sleep(30)
+  void p.rerender()
+  await sleep(30)
+  const reopen = p.press({ type: 'Button', text: 'pipeline-app' })
+  await sleep(700)
+  p.rerender()
+  assert.ok(!JSON.stringify(p.tree()).includes('STALE stage'), 'the old reply is not drawn')
+  await Promise.all([firstVisit, back, reopen])
+  p.unmount()
+})
+
+test('a job-detail reply from an earlier visit is not drawn when the job is opened again', async () => {
+  let calls = 0
+  const body = (name: string) => ({ job: { ...job, name }, builds: [old42], parameters: [] })
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.jobDetail': () => {
+        calls += 1
+        if (calls === 1) return new Promise((resolve) => setTimeout(() => resolve(body('STALE job')), 600))
+        return new Promise((resolve) => setTimeout(() => resolve(body('pipeline-app')), 300))
+      }
+    })
+  })
+  const firstVisit = p.press({ type: 'Button', text: 'pipeline-app' })
+  await sleep(50)
+  const back = p.press({ type: 'Button', text: '← Back' })
+  await sleep(30)
+  void p.rerender()
+  await sleep(30)
+  const reopen = p.press({ type: 'Button', text: 'pipeline-app' })
+  await sleep(700)
+  p.rerender()
+  assert.ok(!JSON.stringify(p.tree()).includes('STALE job'), 'the old job detail is not drawn')
+  await Promise.all([firstVisit, back, reopen])
+  p.unmount()
+})
+
+test('a build-detail reply from an earlier visit is not drawn when the job is opened again', async () => {
+  let calls = 0
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.buildDetail': () => {
+        calls += 1
+        if (calls === 1) return new Promise((resolve) => setTimeout(() => resolve(buildBody('STALE commit')), 600))
+        return new Promise((resolve) => setTimeout(() => resolve(buildBody('FRESH commit')), 300))
+      }
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  const firstOpen = p.toggle({ type: 'Collapsible', label: 'Details' })
+  await sleep(50)
+  const back = p.press({ type: 'Button', text: '← Back' })
+  await sleep(30)
+  void p.rerender()
+  await sleep(30)
+  const reopen = p.press({ type: 'Button', text: 'pipeline-app' })
+  await sleep(100)
+  const reopenDetails = p.toggle({ type: 'Collapsible', label: 'Details' })
+  await sleep(600)
+  p.rerender()
+  assert.ok(!JSON.stringify(p.tree()).includes('STALE commit'), 'the old reply is not drawn')
+  await Promise.all([firstOpen, back, reopen, reopenDetails])
+  p.unmount()
+})
+
+test('a paused build counts as running, so the stage list keeps refreshing', async () => {
+  let stageCalls = 0
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.stages': () => {
+        stageCalls += 1
+        return stagesWith('Approve', 'PAUSED_PENDING_INPUT')
+      }
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  const first = stageCalls
+  await sleep(5400)
+  assert.ok(stageCalls > first, 'a second stage request arrived for a paused build')
+  p.unmount()
+})
+
+test('a build queued after the job was opened is picked up by the stage list', async () => {
+  let detailCalls = 0
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.jobDetail': () => {
+        detailCalls += 1
+        if (detailCalls === 1) return { job: { ...job, inQueue: true }, builds: [old42], parameters: [] }
+        const building = { number: 43, result: null, building: true, timestamp: now - 1000, duration: 0, url: '' }
+        return { job: { ...job, building: true }, builds: [building, old42], parameters: [] }
+      },
+      'jenkins.stages': () => stagesWith('Compile')
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await sleep(200)
+  p.rerender()
+  assert.ok(detailCalls >= 2, 'the job flags were reloaded once the stages showed nothing running')
+  assert.ok(JSON.stringify(p.tree()).includes('Building'), 'the queued build is now listed as building')
+  p.unmount()
+})
+
+test('Back to Job after a list Log button loads the job detail and its stages', async () => {
+  let detailCalls = 0
+  let stageCalls = 0
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.jobDetail': () => {
+        detailCalls += 1
+        return { job, builds: [old42], parameters: [] }
+      },
+      'jenkins.stages': runningStages(() => (stageCalls += 1))
+    })
+  })
+  await p.press({ type: 'Button', text: 'Console' })
+  await p.press({ type: 'Button', text: '← Back to Job' })
+  await sleep(100)
+  p.rerender()
+  assert.ok(detailCalls >= 1, 'the job detail loads')
+  assert.ok(stageCalls >= 1, 'the stages load')
+  p.unmount()
+})
