@@ -136,6 +136,66 @@ export type JenkinsConsoleLog = {
   building: boolean
   result: string | null
   error?: string
+  // True when the first load kept only the tail of the log.
+  cut?: boolean
+  // X-Text-Size as Jenkins reported it (bytes).
+  serverSize?: number
+}
+
+export type JenkinsStage = {
+  id: string
+  name: string
+  status: string
+  startTimeMillis: number
+  durationMillis: number
+}
+
+export type JenkinsStageRun = {
+  buildNumber: number
+  name: string
+  status: string
+  durationMillis: number
+  stages: JenkinsStage[]
+}
+
+export type JenkinsStageRuns = {
+  fullName: string
+  runs: JenkinsStageRun[]
+  // wfapi answered 404: no stage view for this job. Hide the section, no error.
+  unavailable?: boolean
+  error?: string
+}
+
+export type JenkinsStageLogNode = {
+  id: string
+  name: string
+  status: string
+  text: string
+  hasMore: boolean
+  error?: string
+}
+
+export type JenkinsStageLog = {
+  fullName: string
+  buildNumber: number
+  stageId: string
+  nodes: JenkinsStageLogNode[]
+  nodesHidden: number
+  error?: string
+}
+
+export type JenkinsBuildDetail = {
+  fullName: string
+  buildNumber: number
+  url: string
+  commits: Array<{ id: string; message: string; author: string }>
+  commitsHidden: number
+  // `hidden` when Jenkins gives no value (password parameters).
+  parameters: Array<{ name: string; value?: string; hidden: boolean }>
+  parametersHidden: number
+  artifacts: Array<{ name: string; href: string }>
+  artifactsHidden: number
+  error?: string
 }
 
 declare module 'orca' {
@@ -167,6 +227,18 @@ declare module 'orca' {
     'jenkins.consoleLog': {
       input: { fullName: string; buildNumber?: number; start?: number }
       output: JenkinsConsoleLog
+    }
+    'jenkins.stages': {
+      input: { fullName: string }
+      output: JenkinsStageRuns
+    }
+    'jenkins.stageLog': {
+      input: { fullName: string; buildNumber: number; stageId: string }
+      output: JenkinsStageLog
+    }
+    'jenkins.buildDetail': {
+      input: { fullName: string; buildNumber: number }
+      output: JenkinsBuildDetail
     }
     'jenkins.triggerBuild': {
       input: { fullName: string; parameters?: Record<string, string | boolean> }

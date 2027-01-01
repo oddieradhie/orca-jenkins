@@ -6,12 +6,15 @@ import {
   Callout,
   Card,
   Code,
+  Collapsible,
   derived,
   EmptyState,
   Heading,
+  host,
   IconButton,
   Image,
   Input,
+  Link,
   plugin,
   Progress,
   read,
@@ -28,10 +31,12 @@ import {
   Text,
   Textarea,
   type PanelContext,
+  type ReadonlyAtom,
   type Tone
 } from 'orca'
 import type {
   JenkinsActiveBuild,
+  JenkinsBuildDetail,
   JenkinsBuildSummary,
   JenkinsConsoleLog,
   JenkinsDashboardData,
@@ -39,9 +44,19 @@ import type {
   JenkinsJobDetail,
   JenkinsJobStatus,
   JenkinsParameterDef,
-  JenkinsQueueItem
+  JenkinsQueueItem,
+  JenkinsStageLog,
+  JenkinsStageRuns
 } from './protocol'
 import { compareJobs } from './protocol'
+import {
+  matchLogLines,
+  splitForView,
+  stageStatusInfo,
+  VIEW_BLOCK_CHARS,
+  VIEW_MAX_BLOCKS
+} from './insight'
+import { type LogChunk, LogFollower } from './logFollow'
 
 type FeedbackState = {
   tone: Tone
@@ -90,6 +105,29 @@ const paramValuesAtom = atom<Record<string, string | boolean>>({})
 
 const consoleLogAtom = atom<JenkinsConsoleLog | null>(null)
 const consoleLoadingAtom = atom<boolean>(false)
+const logSearchAtom = atom<string>('')
+const stagesAtom = atom<{ fullName: string; result: JenkinsStageRuns } | null>(null)
+const stagesLoadingAtom = atom<boolean>(false)
+const stageLogAtom = atom<{
+  fullName: string
+  buildNumber: number
+  stageName: string
+  log: JenkinsStageLog | null
+} | null>(null)
+type BuildDetailState = { loading: boolean; detail: JenkinsBuildDetail | null; error?: string }
+const buildDetailsAtom = atom<Record<string, BuildDetailState>>({})
+
+// Live log and stage refresh run outside render. Neither sends requests while the panel is hidden.
+let panelVisible: ReadonlyAtom<boolean> | null = null
+let activeFollower: LogFollower | null = null
+let stageTimer: ReturnType<typeof setTimeout> | null = null
+let stageInFlight = false
+let stageJob = ''
+const STAGE_REFRESH_MS = 5000
+
+function isVisible(): boolean {
+  return panelVisible ? Boolean(read(panelVisible)) : true
+}
 
 let activeSignal: AbortSignal | null = null
 
@@ -205,9 +243,14 @@ function incrementVersion(version: string): string {
 
 async function openJobDetail(job: JenkinsJob): Promise<void> {
   set(selectedJobAtom, job)
-  set(consoleLogAtom, null)
+  closeLiveLog()
+  stopStageRefresh()
+  set(stagesAtom, null)
+  set(stageLogAtom, null)
+  set(buildDetailsAtom, {})
   set(showParamsFormAtom, false)
   set(detailLoadingAtom, true)
+  void loadStages(job.fullName)
   try {
     const detail = await plugin.request('jenkins.jobDetail', { fullName: job.fullName })
     if (isAborted()) return
@@ -257,27 +300,178 @@ async function openJobDetail(job: JenkinsJob): Promise<void> {
   }
 }
 
-async function openConsoleLog(fullName: string, buildNumber: number): Promise<void> {
+function closeLiveLog(): void {
+  activeFollower?.close()
+  activeFollower = null
+  set(consoleLogAtom, null)
+  set(consoleLoadingAtom, false)
+}
+
+// Leaves a job: closes its log, stage view and build details.
+function leaveJobDetail(): void {
+  set(selectedJobAtom, null)
+  set(jobDetailAtom, null)
+  closeLiveLog()
+  stopStageRefresh()
+  set(stagesAtom, null)
+  set(stageLogAtom, null)
+  set(buildDetailsAtom, {})
+}
+
+// Opens a build's console log and follows it while it runs (see logFollow.ts).
+function openConsoleLog(fullName: string, buildNumber: number): void {
+  closeLiveLog()
+  set(logSearchAtom, '')
+  const follower: LogFollower = new LogFollower({
+    fetchChunk: async (start, signal): Promise<LogChunk> => {
+      const res = await plugin.request(
+        'jenkins.consoleLog',
+        start === undefined ? { fullName, buildNumber } : { fullName, buildNumber, start },
+        { signal, timeoutMs: 20000 }
+      )
+      // A worker error is a failed poll: keep the text, back off, retry.
+      if (res.error) throw new Error(res.error)
+      return res
+    },
+    isVisible,
+    onChange: (view) => {
+      if (activeFollower !== follower) return
+      set(consoleLogAtom, {
+        fullName,
+        buildNumber: view.buildNumber || buildNumber,
+        text: view.text,
+        hasMore: false,
+        textSize: 0,
+        building: view.building,
+        result: view.result,
+        cut: view.cut,
+        ...(view.error ? { error: view.error } : {})
+      })
+      set(consoleLoadingAtom, view.loading)
+    }
+  })
+  activeFollower = follower
+  set(consoleLogAtom, { fullName, buildNumber, text: '', hasMore: false, textSize: 0, building: true, result: null })
   set(consoleLoadingAtom, true)
+  follower.start()
+}
+
+// Called from render: lets a live log that was paused while hidden continue. Only schedules.
+function resumeLiveLog(): void {
+  if (panelVisible) read(panelVisible)
+  activeFollower?.resumeIfVisible()
+}
+
+function stopStageRefresh(): void {
+  if (stageTimer !== null) clearTimeout(stageTimer)
+  stageTimer = null
+  stageJob = ''
+}
+
+function latestRunning(result: JenkinsStageRuns | null | undefined): boolean {
+  return Boolean(result && !result.unavailable && !result.error && result.runs[0]?.status === 'IN_PROGRESS')
+}
+
+function scheduleStages(fullName: string, ms: number): void {
+  if (stageTimer !== null) clearTimeout(stageTimer)
+  stageTimer = setTimeout(() => {
+    stageTimer = null
+    if (!isVisible()) return
+    void loadStages(fullName)
+  }, ms)
+}
+
+async function loadStages(fullName: string): Promise<void> {
+  stageJob = fullName
+  stageInFlight = true
+  set(stagesLoadingAtom, true)
   try {
-    const log = await plugin.request('jenkins.consoleLog', {
-      fullName,
-      buildNumber,
-      start: 0
-    })
-    if (isAborted()) return
-    set(consoleLogAtom, log)
+    const result = await plugin.request('jenkins.stages', { fullName })
+    if (isAborted() || stageJob !== fullName) return
+    set(stagesAtom, { fullName, result })
+    if (latestRunning(result)) scheduleStages(fullName, STAGE_REFRESH_MS)
   } catch (err) {
-    if (isAborted()) return
-    set(feedbackAtom, {
-      tone: 'danger',
-      title: 'Failed to load console log',
-      message: err instanceof Error ? err.message : String(err)
+    if (isAborted() || stageJob !== fullName) return
+    set(stagesAtom, {
+      fullName,
+      result: { fullName, runs: [], error: err instanceof Error ? err.message : String(err) }
     })
   } finally {
-    if (!isAborted()) {
-      set(consoleLoadingAtom, false)
+    if (stageJob === fullName) {
+      stageInFlight = false
+      set(stagesLoadingAtom, false)
     }
+  }
+}
+
+// Called from render: while the latest build runs and the panel is visible, keep stages fresh.
+function resumeStages(): void {
+  const current = read(stagesAtom)
+  if (!current || stageInFlight || stageTimer !== null || !latestRunning(current.result)) return
+  if (!isVisible()) return
+  scheduleStages(current.fullName, 0)
+}
+
+async function openStageLog(fullName: string, buildNumber: number, stageId: string, stageName: string): Promise<void> {
+  set(stageLogAtom, { fullName, buildNumber, stageName, log: null })
+  try {
+    const log = await plugin.request('jenkins.stageLog', { fullName, buildNumber, stageId })
+    if (isAborted()) return
+    set(stageLogAtom, { fullName, buildNumber, stageName, log })
+  } catch (err) {
+    if (isAborted()) return
+    set(stageLogAtom, {
+      fullName,
+      buildNumber,
+      stageName,
+      log: {
+        fullName,
+        buildNumber,
+        stageId,
+        nodes: [],
+        nodesHidden: 0,
+        error: err instanceof Error ? err.message : String(err)
+      }
+    })
+  }
+}
+
+async function loadBuildDetail(fullName: string, buildNumber: number): Promise<void> {
+  const key = `${fullName}#${buildNumber}`
+  const prev = read(buildDetailsAtom)[key]
+  if (prev?.loading || prev?.detail) return
+  set(buildDetailsAtom, { ...read(buildDetailsAtom), [key]: { loading: true, detail: null } })
+  try {
+    const detail = await plugin.request('jenkins.buildDetail', { fullName, buildNumber })
+    if (isAborted()) return
+    set(buildDetailsAtom, { ...read(buildDetailsAtom), [key]: { loading: false, detail } })
+  } catch (err) {
+    if (isAborted()) return
+    set(buildDetailsAtom, {
+      ...read(buildDetailsAtom),
+      [key]: { loading: false, detail: null, error: err instanceof Error ? err.message : String(err) }
+    })
+  }
+}
+
+// Offers the loaded log text through the host save dialog. Needs a press (this is called from onPress).
+async function saveLog(fullName: string, buildNumber: number, text: string): Promise<void> {
+  if (!host.has('files.saveAs')) return
+  try {
+    const res = await host.call('files.saveAs', {
+      suggestedName: `${fullName.replace(/\//g, '-')}-${buildNumber}.log`,
+      mimeType: 'text/plain',
+      data: text
+    })
+    if (res.status === 'saved') {
+      set(feedbackAtom, { tone: 'success', title: 'Log saved', message: `${fullName} #${buildNumber}` })
+    }
+  } catch (err) {
+    set(feedbackAtom, {
+      tone: 'danger',
+      title: 'Could not save log',
+      message: err instanceof Error ? err.message : String(err)
+    })
   }
 }
 
@@ -334,9 +528,7 @@ async function handleClearConfig(): Promise<void> {
     const res = await plugin.request('jenkins.clearConfig', {})
     if (isAborted()) return
     set(dashboardAtom, res.dashboard)
-    set(selectedJobAtom, null)
-    set(jobDetailAtom, null)
-    set(consoleLogAtom, null)
+    leaveJobDetail()
     set(showSettingsAtom, false)
     populateSettingsForm(res.dashboard)
     set(feedbackAtom, {
@@ -614,15 +806,18 @@ function ConsoleLogView({
 }) {
   const loading = read(consoleLoadingAtom)
   const busy = read(busyActionAtom)
-  const rawText = formatConsoleOutput(log.text || '(No console output yet)')
-  const maxChars = 14000
-  const truncated = rawText.length > maxChars
-  const displayText = truncated ? rawText.slice(rawText.length - maxChars) : rawText
+  const query = read(logSearchAtom)
+  resumeLiveLog()
+  const text = formatConsoleOutput(log.text)
+  const search = query ? matchLogLines(text, query) : null
+  const shown = splitForView(search ? search.text : text || '(No console output yet)')
+  const following = log.building && !log.error
+  const maxChars = (VIEW_BLOCK_CHARS * VIEW_MAX_BLOCKS).toLocaleString()
 
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
-        <Button size="xs" variant="ghost" onPress={() => set(consoleLogAtom, null)}>
+        <Button size="xs" variant="ghost" onPress={() => closeLiveLog()}>
           ← Back to Job
         </Button>
         <Row gap="xs" align="center">
@@ -648,6 +843,15 @@ function ConsoleLogView({
             disabled={loading}
             onPress={() => void openConsoleLog(job.fullName, log.buildNumber)}
           />
+          {host.has('files.saveAs') && (
+            <Button
+              size="xs"
+              variant="outline"
+              onPress={() => void saveLog(job.fullName, log.buildNumber, log.text)}
+            >
+              Save log
+            </Button>
+          )}
         </Row>
       </Row>
 
@@ -656,23 +860,47 @@ function ConsoleLogView({
           {job.fullName} #{log.buildNumber}
         </Text>
         {loading && <Spinner size="sm" label="Loading console log" />}
+        {following && !loading && <Text size="xs" muted>Live · updates every 3 s</Text>}
       </Row>
 
       {log.error && (
-        <Callout tone="danger" title="Console Log Error">
-          {log.error}
+        <Callout tone="danger" title={following ? 'Live updates paused' : 'Console Log Error'}>
+          {following ? `${log.error} Retrying automatically.` : log.error}
         </Callout>
       )}
 
-      {truncated && (
-        <Text size="xs" tone="secondary">
-          Showing last {maxChars.toLocaleString()} characters of console output.
+      {log.cut && (
+        <Text size="xs" muted>
+          Showing the last 1 MiB of output. Earlier lines are not loaded.
         </Text>
       )}
 
-      <Box border={true} background="muted" radius="sm" padding="sm">
-        <Code block>{displayText}</Code>
-      </Box>
+      <Input
+        label="Search log"
+        labelHidden={true}
+        placeholder="Search log"
+        type="search"
+        value={query}
+        onChange={(v) => set(logSearchAtom, v)}
+      />
+      {search && (
+        <Text size="xs" muted>
+          {search.matches === 0
+            ? 'No matching lines'
+            : `${search.matches} matching ${search.matches === 1 ? 'line' : 'lines'}`}
+        </Text>
+      )}
+      {shown.cut && (
+        <Text size="xs" muted>
+          Showing the last {maxChars} characters. Save log keeps all loaded text.
+        </Text>
+      )}
+
+      {shown.blocks.map((block, i) => (
+        <Box key={i} border={true} background="muted" radius="sm" padding="sm">
+          <Code block>{block}</Code>
+        </Box>
+      ))}
     </Stack>
   )
 }
@@ -687,6 +915,10 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
   if (consoleLog) {
     return <ConsoleLogView job={job} log={consoleLog} />
   }
+  const stageLog = read(stageLogAtom)
+  if (stageLog && stageLog.fullName === job.fullName) {
+    return <StageLogView state={stageLog} />
+  }
 
   const activeJob = detail?.job ?? job
   const isFavorite = read(favoritesAtom)?.has(activeJob.fullName) ?? activeJob.isFavorite
@@ -699,11 +931,7 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
         <Button
           size="xs"
           variant="ghost"
-          onPress={() => {
-            set(selectedJobAtom, null)
-            set(jobDetailAtom, null)
-            set(consoleLogAtom, null)
-          }}
+          onPress={() => leaveJobDetail()}
         >
           ← Back
         </Button>
@@ -809,6 +1037,8 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
         </Callout>
       )}
 
+      <StagesPanel job={activeJob} />
+
       <Row justify="between" align="center">
         <Heading level={4}>Recent Builds</Heading>
         {loading && <Spinner size="sm" label="Loading builds" />}
@@ -866,11 +1096,198 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
                     {formatRelativeTime(b.timestamp)}
                   </Text>
                 </Row>
+
+                <Collapsible
+                  title="Details"
+                  description="Commits, parameters, artifacts"
+                  onChange={(open) => {
+                    if (open) void loadBuildDetail(activeJob.fullName, b.number)
+                  }}
+                >
+                  <BuildDetailView fullName={activeJob.fullName} buildNumber={b.number} />
+                </Collapsible>
               </Stack>
             </Card>
           ))}
         </Stack>
       )}
+    </Stack>
+  )
+}
+
+function StagesPanel({ job }: { job: JenkinsJob }) {
+  const stages = read(stagesAtom)
+  const loading = read(stagesLoadingAtom)
+  resumeStages()
+  const current = stages && stages.fullName === job.fullName ? stages.result : null
+  if (!current) {
+    return loading ? <Spinner size="sm" label="Loading stages" /> : null
+  }
+  // No stage view on this job (404): hide the section without an error.
+  if (current.unavailable) return null
+  if (current.error) {
+    return <Text size="xs" tone="danger">{`Stage view unavailable: ${current.error}`}</Text>
+  }
+  if (current.runs.length === 0) {
+    return <Text size="xs" muted>No pipeline runs yet.</Text>
+  }
+
+  return (
+    <Stack gap="xs">
+      <Heading level={4}>{`Stages · last ${current.runs.length} ${current.runs.length === 1 ? 'build' : 'builds'}`}</Heading>
+      {current.runs.map((run, i) => {
+        const runInfo = stageStatusInfo(run.status)
+        return (
+          <Collapsible
+            key={run.buildNumber}
+            title={`#${run.buildNumber} ${runInfo.glyph} ${runInfo.label}`}
+            description={`${formatDuration(run.durationMillis)}${run.name ? ` · ${run.name}` : ''}`}
+            defaultOpen={i === 0}
+          >
+            <Stack gap="xs">
+              {run.stages.length === 0 && <Text size="xs" muted>No stages reported.</Text>}
+              {run.stages.map((stage, j) => {
+                const info = stageStatusInfo(stage.status)
+                return (
+                  <Row key={`${stage.id}-${j}`} justify="between" align="center" gap="xs" wrap>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onPress={() => void openStageLog(job.fullName, run.buildNumber, stage.id, stage.name)}
+                    >
+                      {stage.name || 'Unnamed stage'}
+                    </Button>
+                    <Text size="xs" muted>{`${info.glyph} ${info.label} · ${formatDuration(stage.durationMillis)}`}</Text>
+                  </Row>
+                )
+              })}
+            </Stack>
+          </Collapsible>
+        )
+      })}
+    </Stack>
+  )
+}
+
+function StageLogView({
+  state
+}: {
+  state: { fullName: string; buildNumber: number; stageName: string; log: JenkinsStageLog | null }
+}) {
+  const log = state.log
+  const anyHasMore = Boolean(log?.nodes.some((n) => n.hasMore))
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center">
+        <Button size="xs" variant="ghost" onPress={() => set(stageLogAtom, null)}>
+          ← Back to Job
+        </Button>
+        <Text size="xs" muted>{`#${state.buildNumber}`}</Text>
+      </Row>
+      <Heading level={4}>{state.stageName || 'Stage'}</Heading>
+
+      {!log && <Spinner size="sm" label="Loading stage log" />}
+      {log?.error && (
+        <Callout tone="danger" title="Stage log error">
+          {log.error}
+        </Callout>
+      )}
+      {log && !log.error && log.nodes.length === 0 && (
+        <EmptyState title="No output" description="This stage has no steps with output." />
+      )}
+
+      {log?.nodes.map((node) => {
+        const info = stageStatusInfo(node.status)
+        const blocks = splitForView(node.text || '(no output)')
+        return (
+          <Stack key={node.id} gap="xs">
+            <Row justify="between" align="center" gap="xs" wrap>
+              <Text size="xs" weight="semibold">{node.name || `Step ${node.id}`}</Text>
+              <Badge tone={info.tone}>{`${info.glyph} ${info.label}`}</Badge>
+            </Row>
+            {node.error && <Text size="xs" tone="danger">{node.error}</Text>}
+            {blocks.blocks.map((block, i) => (
+              <Box key={i} border={true} background="muted" radius="sm" padding="sm">
+                <Code block>{block}</Code>
+              </Box>
+            ))}
+            {node.hasMore && <Text size="xs" muted>This output is cut at about 10 KB.</Text>}
+          </Stack>
+        )
+      })}
+      {log && log.nodesHidden > 0 && <Text size="xs" muted>{`${log.nodesHidden} more steps not shown.`}</Text>}
+
+      {anyHasMore && (
+        <Button
+          size="xs"
+          variant="outline"
+          onPress={() => {
+            set(stageLogAtom, null)
+            void openConsoleLog(state.fullName, state.buildNumber)
+          }}
+        >
+          Open full build log
+        </Button>
+      )}
+    </Stack>
+  )
+}
+
+function BuildDetailView({ fullName, buildNumber }: { fullName: string; buildNumber: number }) {
+  const state = read(buildDetailsAtom)[`${fullName}#${buildNumber}`]
+  if (!state || state.loading) return <Spinner size="sm" label="Loading build details" />
+  if (state.error) {
+    return (
+      <Callout tone="danger" title="Build details unavailable">
+        {state.error}
+      </Callout>
+    )
+  }
+  const d = state.detail
+  if (!d) return null
+
+  return (
+    <Stack gap="sm">
+      {d.error && (
+        <Callout tone="danger" title="Build details unavailable">
+          {d.error}
+        </Callout>
+      )}
+
+      <Stack gap="xs">
+        <Text size="xs" weight="semibold">Commits</Text>
+        {d.commits.length === 0 && <Text size="xs" muted>No commits recorded.</Text>}
+        {d.commits.map((c, i) => (
+          <Stack key={`${c.id}-${i}`} gap="xs">
+            <Text size="xs" truncate>{`${c.id} ${c.message || '(no message)'}`}</Text>
+            <Text size="xs" muted>{c.author || 'Unknown author'}</Text>
+          </Stack>
+        ))}
+        {d.commitsHidden > 0 && <Text size="xs" muted>{`${d.commitsHidden} more commits not shown.`}</Text>}
+      </Stack>
+
+      <Stack gap="xs">
+        <Text size="xs" weight="semibold">Parameters</Text>
+        {d.parameters.length === 0 && <Text size="xs" muted>No parameters.</Text>}
+        {d.parameters.map((p, i) => (
+          <Row key={`${p.name}-${i}`} gap="xs" wrap>
+            <Text size="xs" weight="semibold">{p.name}</Text>
+            <Text size="xs" muted={p.hidden}>{p.hidden ? 'hidden' : (p.value ?? '')}</Text>
+          </Row>
+        ))}
+        {d.parametersHidden > 0 && <Text size="xs" muted>{`${d.parametersHidden} more parameters not shown.`}</Text>}
+      </Stack>
+
+      <Stack gap="xs">
+        <Text size="xs" weight="semibold">Artifacts</Text>
+        {d.artifacts.length === 0 && <Text size="xs" muted>No artifacts.</Text>}
+        {d.artifacts.map((a) => (
+          <Link key={a.href} href={a.href}>
+            {a.name}
+          </Link>
+        ))}
+        {d.artifactsHidden > 0 && <Text size="xs" muted>{`${d.artifactsHidden} more artifacts not shown.`}</Text>}
+      </Stack>
     </Stack>
   )
 }
@@ -1110,8 +1527,15 @@ function FolderCard({ folder }: { folder: FolderSummary }) {
 
 export function setup(ctx: PanelContext): void {
   activeSignal = ctx.signal
+  panelVisible = ctx.visible
   set(showSettingsAtom, false)
   ctx.subscriptions.push(
+    {
+      dispose: () => {
+        closeLiveLog()
+        stopStageRefresh()
+      }
+    },
     plugin.on('jenkins.refreshed', (data) => {
       if (isAborted()) return
       const prevData = read(dashboardAtom)

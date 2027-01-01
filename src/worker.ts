@@ -1,6 +1,7 @@
 import type { Disposable, JsonValue, OrcaWorkerApi, Tone } from 'orca/worker'
 import type {
   JenkinsActiveBuild,
+  JenkinsBuildDetail,
   JenkinsBuildSummary,
   JenkinsConfigSummary,
   JenkinsConsoleLog,
@@ -10,11 +11,28 @@ import type {
   JenkinsJobDetail,
   JenkinsJobStatus,
   JenkinsParameterDef,
-  JenkinsQueueItem
+  JenkinsQueueItem,
+  JenkinsStageLog,
+  JenkinsStageLogNode,
+  JenkinsStageRun,
+  JenkinsStageRuns
 } from './protocol'
 import { compareJobs } from './protocol'
+import {
+  artifactHref,
+  LOG_TAIL_BYTES,
+  logHtmlToText,
+  MAX_ARTIFACTS,
+  MAX_COMMITS,
+  MAX_PARAMETERS,
+  MAX_STAGE_NODES,
+  MAX_STAGE_RUNS,
+  positiveInt,
+  skipLeadingContinuation,
+  trimIncompleteUtf8
+} from './insight'
 
-export const CURRENT_VERSION = '1.0.5'
+export const CURRENT_VERSION = '1.1.0'
 const CACHE_KEY = 'cachedDashboard'
 const CONFIG_STORAGE_KEY = 'jenkinsConfig'
 const FAVORITES_STORAGE_KEY = 'jenkinsFavorites'
@@ -355,7 +373,7 @@ async function jenkinsFetch(
   config: JenkinsConfig,
   path: string,
   options: {
-    method?: 'GET' | 'POST'
+    method?: 'GET' | 'POST' | 'HEAD'
     headers?: Record<string, string>
     body?: string
     signal?: AbortSignal
@@ -389,6 +407,15 @@ async function jenkinsFetch(
   }
 }
 
+class JenkinsHttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message)
+  }
+}
+
 async function jenkinsJson<T>(
   config: JenkinsConfig,
   path: string,
@@ -397,12 +424,208 @@ async function jenkinsJson<T>(
   const res = await jenkinsFetch(config, path, { signal })
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) {
-      throw new Error(`Authentication failed (${res.status}). Check your username and API token.`)
+      throw new JenkinsHttpError(
+        res.status,
+        `Authentication failed (${res.status}). Check your username and API token.`
+      )
     }
     const text = await res.text().catch(() => '')
-    throw new Error(`Jenkins API error (${res.status}): ${text.slice(0, 160) || res.statusText}`)
+    throw new JenkinsHttpError(
+      res.status,
+      `Jenkins API error (${res.status}): ${text.slice(0, 160) || res.statusText}`
+    )
   }
   return (await res.json()) as T
+}
+
+// jenkinsFetch clears its timer before the body is read. This one covers the body too,
+// so a hanging body cannot hang a poll.
+async function withTimeout<T>(
+  parent: AbortSignal | undefined,
+  run: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const controller = new AbortController()
+  const onParentAbort = () => controller.abort()
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  if (parent) {
+    if (parent.aborted) controller.abort()
+    else parent.addEventListener('abort', onParentAbort, { once: true })
+  }
+  try {
+    return await run(controller.signal)
+  } finally {
+    clearTimeout(timer)
+    parent?.removeEventListener('abort', onParentAbort)
+  }
+}
+
+function parseSize(value: string | null): number | undefined {
+  const n = Number.parseInt(value ?? '', 10)
+  return Number.isFinite(n) && n >= 0 ? n : undefined
+}
+
+async function headLogSize(
+  config: JenkinsConfig,
+  logPath: string,
+  signal: AbortSignal
+): Promise<number | undefined> {
+  try {
+    const res = await jenkinsFetch(config, `${logPath}?start=0`, { method: 'HEAD', signal })
+    return res.ok ? parseSize(res.headers.get('X-Text-Size')) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+type LogChunk = {
+  text: string
+  textSize: number
+  hasMore: boolean
+  cut: boolean
+  serverSize?: number
+}
+
+// from undefined = first load: the last LOG_TAIL_BYTES of the log.
+// The returned textSize is the byte offset to start the next poll from.
+async function readLogChunk(
+  config: JenkinsConfig,
+  logPath: string,
+  from: number | undefined,
+  signal: AbortSignal
+): Promise<LogChunk> {
+  const sizeHint = from === undefined ? await headLogSize(config, logPath, signal) : undefined
+  let offset =
+    from ?? (sizeHint !== undefined && sizeHint > LOG_TAIL_BYTES ? sizeHint - LOG_TAIL_BYTES : 0)
+  const res = await jenkinsFetch(config, `${logPath}?start=${offset}`, { signal })
+  if (!res.ok) {
+    throw new Error(`Failed to fetch console log (${res.status})`)
+  }
+  let bytes = new Uint8Array(await res.arrayBuffer())
+  let cut = false
+  if (from === undefined) {
+    // No size hint, or the log grew past it: keep only the tail.
+    const extra = Math.max(0, bytes.length - LOG_TAIL_BYTES)
+    offset += extra
+    bytes = bytes.subarray(extra)
+    cut = offset > 0
+  }
+  let head = offset > 0 ? skipLeadingContinuation(bytes) : 0
+  if (cut) {
+    // The first line of a cut tail is partial: drop it.
+    const nl = bytes.indexOf(10, head)
+    if (nl >= 0) head = nl + 1
+  }
+  const keep = trimIncompleteUtf8(bytes)
+  const text = new TextDecoder().decode(bytes.subarray(head, keep))
+  const serverSize = parseSize(res.headers.get('X-Text-Size'))
+  return {
+    text,
+    textSize: offset + keep,
+    hasMore: res.headers.get('X-More-Data') === 'true',
+    cut,
+    ...(serverSize !== undefined ? { serverSize } : {})
+  }
+}
+
+type RawStageRun = { id?: unknown; name?: unknown; status?: unknown; durationMillis?: unknown; stages?: unknown }
+type RawStage = { id?: unknown; name?: unknown; status?: unknown; startTimeMillis?: unknown; durationMillis?: unknown }
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+// wfapi returns newest first. Keep the first MAX_STAGE_RUNS.
+export function normalizeStageRuns(raw: unknown): JenkinsStageRun[] {
+  if (!Array.isArray(raw)) return []
+  const runs: JenkinsStageRun[] = []
+  for (const item of raw.slice(0, MAX_STAGE_RUNS)) {
+    if (!isObject(item)) continue
+    const r = item as RawStageRun
+    const buildNumber = positiveInt(r.id)
+    if (buildNumber === null) continue
+    const stages = Array.isArray(r.stages) ? r.stages.filter(isObject) : []
+    runs.push({
+      buildNumber,
+      name: String(r.name ?? ''),
+      status: String(r.status ?? 'UNKNOWN'),
+      durationMillis: Number(r.durationMillis) || 0,
+      stages: stages.map((stage) => {
+        const s = stage as RawStage
+        return {
+          id: String(s.id ?? ''),
+          name: String(s.name ?? ''),
+          status: String(s.status ?? 'UNKNOWN'),
+          startTimeMillis: Number(s.startTimeMillis) || 0,
+          durationMillis: Number(s.durationMillis) || 0
+        }
+      })
+    })
+  }
+  return runs
+}
+
+const BUILD_DETAIL_TREE =
+  'changeSets[items[commitId,msg,author[fullName]]],changeSet[items[commitId,msg,author[fullName]]],actions[parameters[name,value]],artifacts[fileName,relativePath]'
+
+type RawChangeItem = { commitId?: unknown; msg?: unknown; author?: { fullName?: unknown } | null }
+type RawBuildDetail = {
+  changeSets?: Array<{ items?: RawChangeItem[] } | null>
+  changeSet?: { items?: RawChangeItem[] } | null
+  actions?: Array<{ parameters?: Array<{ name?: unknown; value?: unknown }> } | null>
+  artifacts?: Array<{ fileName?: unknown; relativePath?: unknown } | null>
+}
+
+// Links use the configured base URL (`jenkinsUrl`), never the `url` Jenkins returns.
+export function normalizeBuildDetail(
+  raw: RawBuildDetail,
+  base: { fullName: string; buildNumber: number; jenkinsUrl: string; buildPath: string }
+): JenkinsBuildDetail {
+  const multi = (Array.isArray(raw.changeSets) ? raw.changeSets : []).flatMap((cs) =>
+    Array.isArray(cs?.items) ? cs.items : []
+  )
+  const singleItems = raw.changeSet?.items
+  const single = Array.isArray(singleItems) ? singleItems : []
+  const changes = [...multi, ...single].filter(
+    (c): c is RawChangeItem & { commitId: string } => typeof c?.commitId === 'string' && c.commitId.length > 0
+  )
+  const commits = changes.slice(0, MAX_COMMITS).map((c) => ({
+    id: c.commitId.slice(0, 8),
+    message: String(c.msg ?? '').split('\n')[0]?.trim().slice(0, 200) ?? '',
+    author: String(c.author?.fullName ?? '')
+  }))
+
+  const params: JenkinsBuildDetail['parameters'] = []
+  for (const action of raw.actions ?? []) {
+    for (const p of Array.isArray(action?.parameters) ? action.parameters : []) {
+      if (typeof p?.name !== 'string' || p.name === '') continue
+      const v = p.value
+      // A value that is not a plain scalar (password parameters) is shown as hidden, never guessed.
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        params.push({ name: p.name, value: String(v), hidden: false })
+      } else {
+        params.push({ name: p.name, hidden: true })
+      }
+    }
+  }
+
+  const artifacts: JenkinsBuildDetail['artifacts'] = []
+  for (const a of raw.artifacts ?? []) {
+    const rel = typeof a?.relativePath === 'string' ? a.relativePath : ''
+    const href = rel ? artifactHref(base.jenkinsUrl, base.buildPath, rel) : null
+    if (href) artifacts.push({ name: String(a?.fileName || rel), href })
+  }
+
+  return {
+    fullName: base.fullName,
+    buildNumber: base.buildNumber,
+    url: `${base.jenkinsUrl}${base.buildPath}/`,
+    commits,
+    commitsHidden: changes.length - commits.length,
+    parameters: params.slice(0, MAX_PARAMETERS),
+    parametersHidden: Math.max(0, params.length - MAX_PARAMETERS),
+    artifacts: artifacts.slice(0, MAX_ARTIFACTS),
+    artifactsHidden: Math.max(0, artifacts.length - MAX_ARTIFACTS)
+  }
 }
 
 async function fetchCrumb(
@@ -1020,53 +1243,168 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('jenkins.consoleLog', async ({ fullName, buildNumber, start }, { signal }) => {
     const config = await readConfig(orca)
     const path = jobApiPath(fullName)
-    const buildSegment = buildNumber && buildNumber > 0 ? String(buildNumber) : 'lastBuild'
-    const startOffset = typeof start === 'number' && start >= 0 ? start : 0
+    const build = positiveInt(buildNumber)
+    // undefined = the latest build. Any other value that is not a positive integer is refused.
+    if (buildNumber !== undefined && buildNumber !== null && build === null) {
+      return cleanJson({
+        fullName,
+        buildNumber: 0,
+        text: '',
+        hasMore: false,
+        textSize: 0,
+        building: false,
+        result: null,
+        error: 'Invalid build number.'
+      } satisfies JenkinsConsoleLog)
+    }
+    const buildSegment = build ? String(build) : 'lastBuild'
+    const logPath = `${path}/${buildSegment}/logText/progressiveText`
+    const from = typeof start === 'number' && start >= 0 ? start : undefined
 
     try {
-      const [logRes, metaRes] = await Promise.all([
-        jenkinsFetch(
-          config,
-          `${path}/${buildSegment}/logText/progressiveText?start=${startOffset}`,
-          { signal }
-        ),
-        jenkinsJson<{ number?: number; building?: boolean; result?: string | null }>(
-          config,
-          `${path}/${buildSegment}/api/json?tree=number,building,result`,
-          signal
-        ).catch(() => ({ number: buildNumber ?? 0, building: false, result: null }))
+      const [chunk, metaRes] = await Promise.all([
+        withTimeout(signal, (s) => readLogChunk(config, logPath, from, s)),
+        withTimeout(signal, (s) =>
+          jenkinsJson<{ number?: number; building?: boolean; result?: string | null }>(
+            config,
+            `${path}/${buildSegment}/api/json?tree=number,building,result`,
+            s
+          )
+        ).catch(() => ({ number: build ?? 0, building: false, result: null }))
       ])
-
-      if (!logRes.ok) {
-        throw new Error(`Failed to fetch console log (${logRes.status})`)
-      }
-
-      const text = await logRes.text()
-      const textSizeHeader = logRes.headers.get('X-Text-Size')
-      const moreDataHeader = logRes.headers.get('X-More-Data')
-      const textSize = textSizeHeader ? parseInt(textSizeHeader, 10) || startOffset + text.length : startOffset + text.length
-      const hasMore = moreDataHeader === 'true'
 
       return cleanJson({
         fullName,
-        buildNumber: Number(metaRes.number ?? buildNumber ?? 0),
-        text,
-        hasMore,
-        textSize,
-        building: Boolean(metaRes.building || hasMore),
-        result: metaRes.result ?? null
+        buildNumber: Number(metaRes.number ?? build ?? 0),
+        text: chunk.text,
+        hasMore: chunk.hasMore,
+        textSize: chunk.textSize,
+        building: Boolean(metaRes.building || chunk.hasMore),
+        result: metaRes.result ?? null,
+        ...(chunk.cut ? { cut: true } : {}),
+        ...(chunk.serverSize !== undefined ? { serverSize: chunk.serverSize } : {})
       } satisfies JenkinsConsoleLog)
     } catch (err) {
       return cleanJson({
         fullName,
-        buildNumber: buildNumber ?? 0,
+        buildNumber: build ?? 0,
         text: '',
         hasMore: false,
-        textSize: startOffset,
+        textSize: from ?? 0,
         building: false,
         result: null,
         error: errorMessage(err)
       })
+    }
+  })
+
+  orca.panels.handle('jenkins.stages', async ({ fullName }, { signal }) => {
+    const config = await readConfig(orca)
+    const path = jobApiPath(fullName)
+    if (!isConfigured(config) || !path) {
+      return cleanJson({ fullName, runs: [], error: 'Jenkins is not configured.' } satisfies JenkinsStageRuns)
+    }
+    try {
+      const raw = await withTimeout(signal, (s) => jenkinsJson<unknown>(config, `${path}/wfapi/runs`, s))
+      return cleanJson({ fullName, runs: normalizeStageRuns(raw) } satisfies JenkinsStageRuns)
+    } catch (err) {
+      if (err instanceof JenkinsHttpError && err.status === 404) {
+        return cleanJson({ fullName, runs: [], unavailable: true } satisfies JenkinsStageRuns)
+      }
+      return cleanJson({ fullName, runs: [], error: errorMessage(err) } satisfies JenkinsStageRuns)
+    }
+  })
+
+  orca.panels.handle('jenkins.stageLog', async ({ fullName, buildNumber, stageId }, { signal }) => {
+    const build = positiveInt(buildNumber)
+    const stage = positiveInt(stageId)
+    const fail = (error: string) =>
+      cleanJson({
+        fullName,
+        buildNumber: build ?? 0,
+        stageId: String(stageId ?? ''),
+        nodes: [],
+        nodesHidden: 0,
+        error
+      } satisfies JenkinsStageLog)
+    if (!build || !stage) return fail('Invalid build number or stage id.')
+
+    const config = await readConfig(orca)
+    const path = jobApiPath(fullName)
+    if (!isConfigured(config) || !path) return fail('Jenkins is not configured.')
+
+    const buildPath = `${path}/${build}`
+    try {
+      const described = await withTimeout(signal, (s) =>
+        jenkinsJson<{ stageFlowNodes?: unknown }>(config, `${buildPath}/execution/node/${stage}/wfapi/describe`, s)
+      )
+      const flowNodes = (Array.isArray(described.stageFlowNodes) ? described.stageFlowNodes : [])
+        .filter(isObject)
+        .map((n) => ({ id: positiveInt(n.id), name: String(n.name ?? ''), status: String(n.status ?? 'UNKNOWN') }))
+        .filter((n): n is { id: number; name: string; status: string } => n.id !== null)
+
+      // One node at a time: bounded concurrency, and a cancelled poll stops the loop.
+      const nodes: JenkinsStageLogNode[] = []
+      for (const node of flowNodes.slice(0, MAX_STAGE_NODES)) {
+        if (signal?.aborted) break
+        try {
+          const log = await withTimeout(signal, (s) =>
+            jenkinsJson<{ text?: unknown; hasMore?: unknown }>(config, `${buildPath}/execution/node/${node.id}/wfapi/log`, s)
+          )
+          nodes.push({
+            id: String(node.id),
+            name: node.name,
+            status: node.status,
+            text: logHtmlToText(String(log.text ?? '')),
+            hasMore: log.hasMore === true
+          })
+        } catch (err) {
+          nodes.push({ id: String(node.id), name: node.name, status: node.status, text: '', hasMore: false, error: errorMessage(err) })
+        }
+      }
+      return cleanJson({
+        fullName,
+        buildNumber: build,
+        stageId: String(stage),
+        nodes,
+        nodesHidden: Math.max(0, flowNodes.length - MAX_STAGE_NODES)
+      } satisfies JenkinsStageLog)
+    } catch (err) {
+      return fail(errorMessage(err))
+    }
+  })
+
+  orca.panels.handle('jenkins.buildDetail', async ({ fullName, buildNumber }, { signal }) => {
+    const build = positiveInt(buildNumber)
+    const empty = {
+      fullName,
+      buildNumber: build ?? 0,
+      url: '',
+      commits: [],
+      commitsHidden: 0,
+      parameters: [],
+      parametersHidden: 0,
+      artifacts: [],
+      artifactsHidden: 0
+    }
+    if (!build) return cleanJson({ ...empty, error: 'Invalid build number.' } satisfies JenkinsBuildDetail)
+
+    const config = await readConfig(orca)
+    const path = jobApiPath(fullName)
+    if (!isConfigured(config) || !path) {
+      return cleanJson({ ...empty, error: 'Jenkins is not configured.' } satisfies JenkinsBuildDetail)
+    }
+
+    const buildPath = `${path}/${build}`
+    try {
+      const raw = await withTimeout(signal, (s) =>
+        jenkinsJson<RawBuildDetail>(config, `${buildPath}/api/json?tree=${encodeURIComponent(BUILD_DETAIL_TREE)}`, s)
+      )
+      return cleanJson(
+        normalizeBuildDetail(raw, { fullName, buildNumber: build, jenkinsUrl: config.jenkinsUrl, buildPath })
+      )
+    } catch (err) {
+      return cleanJson({ ...empty, error: errorMessage(err) } satisfies JenkinsBuildDetail)
     }
   })
 

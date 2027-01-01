@@ -384,7 +384,7 @@ test('fetches jobDetail, triggers parameterized build with crumb, and reads cons
         ok: true,
         status: 200,
         headers: new Headers({ 'X-Text-Size': '25', 'X-More-Data': 'false' }),
-        text: async () => 'Started by user Demo\nOK\n'
+        arrayBuffer: async () => new TextEncoder().encode('Started by user Demo\nOK\n').buffer
       } as unknown as Response
     }
     if (u.includes('/42/api/json')) {
@@ -481,4 +481,272 @@ test('fetches jobDetail, triggers parameterized build with crumb, and reads cons
   assert.equal(log.buildNumber, 42)
   assert.equal(log.result, 'SUCCESS')
   assert.ok(log.text.includes('Started by user Demo'))
+})
+
+// ---- v1.1.0: stage view, live log, build details -------------------------
+
+function jsonResp(status: number, body: unknown): Response {
+  const text = JSON.stringify(body)
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: '',
+    headers: new Headers(),
+    json: async () => JSON.parse(text),
+    text: async () => text,
+    arrayBuffer: async () => new TextEncoder().encode(text).buffer as ArrayBuffer
+  } as unknown as Response
+}
+
+function bytesResp(bytes: Uint8Array, headers: Record<string, string>): Response {
+  return {
+    ok: true,
+    status: 200,
+    statusText: '',
+    headers: new Headers(headers),
+    text: async () => new TextDecoder().decode(bytes),
+    arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+  } as unknown as Response
+}
+
+function jenkinsHost() {
+  return mockHost({
+    settings: {
+      jenkinsUrl: 'https://jenkins.example.invalid',
+      username: 'demo',
+      apiToken: 'tok_example_123456'
+    }
+  })
+}
+
+const defaultRoute = () => jsonResp(200, { jobs: [], items: [], busyExecutors: 0, totalExecutors: 2 })
+
+test('stage runs keep the first five runs, map stages, and hide a 404 stage view', async () => {
+  const runs = Array.from({ length: 6 }, (_, i) => ({
+    id: String(50 - i),
+    name: `#${50 - i}`,
+    status: i === 0 ? 'IN_PROGRESS' : 'FAILED',
+    durationMillis: 1000 * i,
+    stages: [
+      { id: '7', name: 'Build', status: 'SUCCESS', startTimeMillis: 1700000000000, durationMillis: 5000 },
+      { id: '9', name: 'Deploy', status: 'UNSTABLE', startTimeMillis: 1700000005000, durationMillis: 800 }
+    ]
+  }))
+  globalThis.fetch = (async (url: unknown) => {
+    const u = String(url)
+    if (u.includes('/job/pipeline-app/wfapi/runs')) return jsonResp(200, runs)
+    if (u.includes('/job/freestyle-job/wfapi/runs')) return jsonResp(404, 'Not Found')
+    if (u.includes('/job/broken-job/wfapi/runs')) return jsonResp(500, 'boom')
+    return defaultRoute()
+  }) as typeof fetch
+
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+
+  const stages = await activeWorker.request('jenkins.stages', { fullName: 'pipeline-app' })
+  assert.equal(stages.runs.length, 5)
+  assert.equal(stages.runs[0]?.buildNumber, 50)
+  assert.equal(stages.runs[0]?.status, 'IN_PROGRESS')
+  assert.equal(stages.runs[0]?.stages[1]?.status, 'UNSTABLE')
+  assert.equal(stages.unavailable, undefined)
+  assert.equal(stages.error, undefined)
+
+  const freestyle = await activeWorker.request('jenkins.stages', { fullName: 'freestyle-job' })
+  assert.equal(freestyle.unavailable, true, '404 means no stage view')
+  assert.equal(freestyle.error, undefined, '404 must not show an error')
+  assert.deepEqual(freestyle.runs, [])
+
+  const broken = await activeWorker.request('jenkins.stages', { fullName: 'broken-job' })
+  assert.equal(broken.unavailable, undefined)
+  assert.ok(broken.error?.includes('Jenkins API error (500)'))
+  assert.deepEqual(broken.runs, [])
+  assert.equal(main.CURRENT_VERSION, '1.1.0')
+})
+
+test('consoleLog loads only the tail of a big log, keeps line and UTF-8 boundaries, and follows by offset', async () => {
+  const lines = Array.from({ length: 200000 }, (_, i) => `log line ${i}\n`).join('')
+  let log = new TextEncoder().encode(lines)
+  const seen: string[] = []
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    const u = String(url)
+    seen.push(`${init?.method ?? 'GET'} ${u}`)
+    if (u.includes('/42/logText/progressiveText')) {
+      const start = Number(new URL(u).searchParams.get('start') ?? '0')
+      const method = init?.method ?? 'GET'
+      const headers = { 'X-Text-Size': String(log.length), 'X-More-Data': 'false' }
+      if (method === 'HEAD') return bytesResp(new Uint8Array(), headers)
+      return bytesResp(log.subarray(start), headers)
+    }
+    if (u.includes('/42/api/json')) return jsonResp(200, { number: 42, building: true, result: null })
+    return defaultRoute()
+  }) as typeof fetch
+
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+
+  const first = await activeWorker.request('jenkins.consoleLog', { fullName: 'deploy-prod', buildNumber: 42 })
+  assert.ok(seen.some((s) => s.startsWith('HEAD ') && s.includes('start=0')), 'size probe is a HEAD request')
+  assert.equal(first.cut, true, 'a big log says it was cut')
+  assert.ok(first.text.length <= 1024 * 1024, 'tail is at most 1 MiB')
+  assert.ok(first.text.startsWith('log line '), 'the partial first line is dropped')
+  assert.ok(first.text.endsWith('log line 199999\n'))
+  assert.equal(first.textSize, log.length)
+
+  // The build writes more; the next poll asks only for the new bytes.
+  log = new TextEncoder().encode(`${lines}tail line\n`)
+  const next = await activeWorker.request('jenkins.consoleLog', {
+    fullName: 'deploy-prod',
+    buildNumber: 42,
+    start: first.textSize
+  })
+  assert.equal(next.text, 'tail line\n')
+  assert.equal(next.cut, undefined)
+  assert.equal(next.serverSize, log.length)
+})
+
+test('consoleLog never splits a UTF-8 character at a start offset or at the end of the log', async () => {
+  // "é" is C3 A9 in UTF-8. Offset 1 lands on the continuation byte A9.
+  const log = new TextEncoder().encode('é'.repeat(10) + '\nok\n')
+  let served = log.subarray(0, 0)
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    const u = String(url)
+    if (u.includes('/7/logText/progressiveText')) {
+      const start = Number(new URL(u).searchParams.get('start') ?? '0')
+      return bytesResp(served.subarray(start), { 'X-Text-Size': String(served.length), 'X-More-Data': 'false' })
+    }
+    if (u.includes('/7/api/json')) return jsonResp(200, { number: 7, building: true, result: null })
+    void init
+    return defaultRoute()
+  }) as typeof fetch
+
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+
+  served = log
+  const midChar = await activeWorker.request('jenkins.consoleLog', { fullName: 'j', buildNumber: 7, start: 1 })
+  assert.equal(midChar.text, 'é'.repeat(9) + '\nok\n')
+  assert.ok(!midChar.text.includes('\uFFFD'))
+
+  // A log still being written ends with half of "é": hold it back until the next poll.
+  served = new Uint8Array([0x61, 0x62, 0xc3])
+  const partial = await activeWorker.request('jenkins.consoleLog', { fullName: 'j', buildNumber: 7, start: 0 })
+  assert.equal(partial.text, 'ab')
+  assert.equal(partial.textSize, 2)
+
+  served = new Uint8Array([0x61, 0x62, 0xc3, 0xa9])
+  const rest = await activeWorker.request('jenkins.consoleLog', { fullName: 'j', buildNumber: 7, start: partial.textSize })
+  assert.equal(rest.text, 'é')
+})
+
+test('consoleLog refuses a build number that is not a positive integer', async () => {
+  const seen: string[] = []
+  globalThis.fetch = (async (url: unknown) => {
+    seen.push(String(url))
+    return defaultRoute()
+  }) as typeof fetch
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+
+  const log = await activeWorker.request('jenkins.consoleLog', { fullName: 'j', buildNumber: -1, start: 0 })
+  assert.equal(log.error, 'Invalid build number.')
+  assert.equal(seen.length, 0, 'no request for an invalid id')
+})
+
+test('stage log turns Jenkins HTML into plain text, bounds nodes, and refuses invalid ids', async () => {
+  const nodes = Array.from({ length: 12 }, (_, i) => ({ id: String(20 + i), name: `step ${i}`, status: 'SUCCESS' }))
+  const requested: string[] = []
+  globalThis.fetch = (async (url: unknown) => {
+    const u = String(url)
+    requested.push(u)
+    if (u.includes('/42/execution/node/7/wfapi/describe')) return jsonResp(200, { stageFlowNodes: nodes })
+    if (u.includes('/42/execution/node/20/wfapi/log')) {
+      return jsonResp(200, {
+        text:
+          '<span class="timestamp"><b>02:11:06</b> </span><span style="display: none">[2026-12-31T19:11:06.828Z]</span>' +
+          'echo &lt;script&gt;alert(1)&lt;/script&gt; &amp;lt;',
+        length: 90,
+        hasMore: true
+      })
+    }
+    if (u.includes('/execution/node/')) return jsonResp(200, { text: 'step ok', length: 7, hasMore: false })
+    return defaultRoute()
+  }) as typeof fetch
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+
+  const log = await activeWorker.request('jenkins.stageLog', { fullName: 'pipeline-app', buildNumber: 42, stageId: '7' })
+  assert.equal(log.error, undefined)
+  assert.equal(log.nodes.length, 10, 'at most 10 flow nodes are read')
+  assert.equal(log.nodesHidden, 2)
+  assert.equal(log.nodes[0]?.text, '02:11:06 echo <script>alert(1)</script> &lt;')
+  assert.equal(log.nodes[0]?.hasMore, true)
+  assert.equal(log.nodes[1]?.text, 'step ok')
+  assert.equal(requested.filter((u) => u.includes('/wfapi/log')).length, 10)
+
+  const bad = await activeWorker.request('jenkins.stageLog', { fullName: 'pipeline-app', buildNumber: 42, stageId: '7/../8' })
+  assert.equal(bad.error, 'Invalid build number or stage id.')
+  const badBuild = await activeWorker.request('jenkins.stageLog', { fullName: 'pipeline-app', buildNumber: 0, stageId: '7' })
+  assert.equal(badBuild.error, 'Invalid build number or stage id.')
+  assert.ok(!requested.some((u) => u.includes('..')), 'no invalid id reached a path')
+})
+
+test('build details read both changeSet shapes, hide password values, and encode artifact paths', async () => {
+  const commitItems = Array.from({ length: 25 }, (_, i) => ({
+    commitId: `abcdef${String(i).padStart(4, '0')}0000`,
+    msg: `fix ${i}\nlong body`,
+    author: { fullName: 'Demo Dev' }
+  }))
+  globalThis.fetch = (async (url: unknown) => {
+    const u = String(url)
+    if (u.includes('/job/pipeline-app/42/api/json')) {
+      return jsonResp(200, {
+        url: 'https://other-origin.example.invalid/job/pipeline-app/42/',
+        changeSets: [{ items: commitItems }],
+        actions: [{ parameters: [{ name: 'VERSION', value: '1.2.9' }, { name: 'DB_PASSWORD' }] }],
+        artifacts: [{ fileName: 'unit report.txt', relativePath: 'reports/unit test #1.txt' }, { fileName: 'bad', relativePath: '../secret' }]
+      })
+    }
+    if (u.includes('/job/freestyle-job/9/api/json')) {
+      return jsonResp(200, {
+        changeSet: { items: [{ commitId: '0123456789abcdef', msg: 'single shape', author: { fullName: 'Ana' } }] },
+        actions: [],
+        artifacts: []
+      })
+    }
+    return defaultRoute()
+  }) as typeof fetch
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+
+  const pipeline = await activeWorker.request('jenkins.buildDetail', { fullName: 'pipeline-app', buildNumber: 42 })
+  assert.equal(pipeline.commits.length, 20)
+  assert.equal(pipeline.commitsHidden, 5)
+  assert.equal(pipeline.commits[0]?.id, 'abcdef00')
+  assert.equal(pipeline.commits[0]?.message, 'fix 0')
+  assert.equal(pipeline.commits[0]?.author, 'Demo Dev')
+  assert.deepEqual(pipeline.parameters, [
+    { name: 'VERSION', value: '1.2.9', hidden: false },
+    { name: 'DB_PASSWORD', hidden: true }
+  ])
+  assert.deepEqual(pipeline.artifacts, [
+    {
+      name: 'unit report.txt',
+      href: 'https://jenkins.example.invalid/job/pipeline-app/42/artifact/reports/unit%20test%20%231.txt'
+    }
+  ])
+  assert.equal(pipeline.url, 'https://jenkins.example.invalid/job/pipeline-app/42/', 'links use the configured origin')
+
+  const freestyle = await activeWorker.request('jenkins.buildDetail', { fullName: 'freestyle-job', buildNumber: 9 })
+  assert.equal(freestyle.commits[0]?.id, '01234567')
+  assert.equal(freestyle.commits[0]?.author, 'Ana')
+  assert.equal(freestyle.commitsHidden, 0)
+})
+
+test('build detail and stage log refuse invalid ids before any request', async () => {
+  const requested: string[] = []
+  globalThis.fetch = (async (url: unknown) => {
+    requested.push(String(url))
+    return defaultRoute()
+  }) as typeof fetch
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+
+  const detail = await activeWorker.request('jenkins.buildDetail', { fullName: 'pipeline-app', buildNumber: -3 })
+  assert.equal(detail.error, 'Invalid build number.')
+  const detailText = await activeWorker.request('jenkins.buildDetail', { fullName: 'pipeline-app', buildNumber: 1.5 })
+  assert.equal(detailText.error, 'Invalid build number.')
+  assert.equal(requested.length, 0)
 })
