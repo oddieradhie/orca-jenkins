@@ -1,8 +1,10 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
+import type { JenkinsDashboardData, JenkinsJob } from './protocol'
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const now = Date.now()
-const job = {
+const job: JenkinsJob = {
   fullName: 'pipeline-app',
   name: 'pipeline-app',
   color: 'blue',
@@ -14,7 +16,7 @@ const job = {
   lastBuild: { number: 42, result: 'SUCCESS', building: false, timestamp: now - 60000, duration: 9000, url: '' }
 }
 
-const dashboard = {
+const dashboard: JenkinsDashboardData = {
   jobs: [job],
   queue: [],
   activeBuilds: [],
@@ -106,7 +108,9 @@ test('job detail shows stages, a stage log, build details, and a live log', asyn
   assert.ok(shown().includes('Live · updates every 3 s'), 'live log says it is following')
 
   await p.type({ type: 'Input', label: 'Search log' }, 'started')
-  assert.ok(shown().includes('1 matching line'), 'search counts matching lines')
+  await sleep(350)
+  p.rerender()
+  assert.ok(shown().includes('1 matching line'), 'search counts matching lines after typing pauses')
   assert.ok(shown().includes('Save log'), 'the host offers files.saveAs, so Save log is drawn')
 
   p.unmount()
@@ -135,5 +139,156 @@ test('a job without a stage view shows no stage section, and a stage error shows
   await p.press({ type: 'IconButton', label: 'Refresh Job' })
   assert.ok(shown().includes('Stage view unavailable: Jenkins API error (500): boom'), 'other errors show a small message')
   assert.ok(shown().includes('Recent Builds'), 'job detail still renders')
+  p.unmount()
+})
+
+// ---- wiring: visibility, leaving, unmount, refresh, stale replies -------
+// The harness redraws after each act. Updates that arrive on their own (timers, late replies)
+// show up after p.rerender().
+
+const liveFrame = (n: number) => ({
+  fullName: 'pipeline-app',
+  buildNumber: 42,
+  text: `line ${n}\n`,
+  hasMore: false,
+  textSize: 7 * n,
+  building: true,
+  result: null
+})
+
+const runningStages = (stageCalls?: () => void) => () => {
+  stageCalls?.()
+  return {
+    fullName: 'pipeline-app',
+    runs: [{ buildNumber: 42, name: '#42', status: 'IN_PROGRESS', durationMillis: 0, stages: [{ id: '7', name: 'Compile', status: 'IN_PROGRESS', startTimeMillis: 0, durationMillis: 0 }] }]
+  }
+}
+
+function wiringHost(extra: Record<string, unknown>) {
+  return mockHost({
+    requests: {
+      'jenkins.dashboard': dashboard,
+      'jenkins.jobDetail': {
+        job,
+        builds: [{ number: 42, result: null, building: true, timestamp: now - 1000, duration: 0, url: '' }],
+        parameters: []
+      },
+      'jenkins.stages': runningStages(),
+      ...extra
+    }
+  })
+}
+
+test('a hidden panel sends no live-log requests; showing it again resumes them', async () => {
+  let logCalls = 0
+  const p = await mount(panel, { host: wiringHost({ 'jenkins.consoleLog': () => liveFrame(++logCalls) }) })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await p.press({ type: 'Button', text: 'Console' })
+  assert.equal(logCalls, 1)
+
+  p.setVisible(false)
+  await sleep(3400)
+  assert.equal(logCalls, 1, 'no request while hidden, even after the 3 s timer')
+
+  p.setVisible(true)
+  await sleep(100)
+  assert.equal(logCalls, 2, 'visible again resumes the follow')
+  p.unmount()
+})
+
+test('leaving a job stops its stage refresh', async () => {
+  let stageCalls = 0
+  const p = await mount(panel, { host: wiringHost({ 'jenkins.stages': runningStages(() => (stageCalls += 1)) }) })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await p.press({ type: 'Button', text: '← Back' })
+  const before = stageCalls
+  await sleep(5600)
+  assert.equal(stageCalls, before, 'no stage refresh after leaving the job')
+  p.unmount()
+})
+
+test('closing a live log stops its requests', async () => {
+  let logCalls = 0
+  const p = await mount(panel, { host: wiringHost({ 'jenkins.consoleLog': () => liveFrame(++logCalls) }) })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await p.press({ type: 'Button', text: 'Console' })
+  await p.press({ type: 'Button', text: '← Back to Job' })
+  const before = logCalls
+  await sleep(3400)
+  assert.equal(logCalls, before, 'no log requests after the log closed')
+  p.unmount()
+})
+
+test('unmounting the panel ends the live log', async () => {
+  let logCalls = 0
+  const p = await mount(panel, { host: wiringHost({ 'jenkins.consoleLog': () => liveFrame(++logCalls) }) })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await p.press({ type: 'Button', text: 'Console' })
+  p.unmount()
+  const before = logCalls
+  await sleep(3400)
+  assert.equal(logCalls, before, 'no requests after the panel closed')
+})
+
+test('the stage list refreshes by itself while the latest build runs', async () => {
+  let stageCalls = 0
+  const p = await mount(panel, { host: wiringHost({ 'jenkins.stages': runningStages(() => (stageCalls += 1)) }) })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  const first = stageCalls
+  await sleep(5400)
+  assert.ok(stageCalls > first, 'a second stage request arrived without any press')
+  p.unmount()
+})
+
+test('a failed stage refresh keeps the stages shown and says so', async () => {
+  let stageCalls = 0
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.stages': () => {
+        stageCalls += 1
+        return stageCalls === 1
+          ? runningStages()()
+          : { fullName: 'pipeline-app', runs: [], error: 'Jenkins API error (503)' }
+      }
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  await sleep(5400)
+  p.rerender()
+  const shown = JSON.stringify(p.tree())
+  assert.ok(shown.includes('Compile'), 'the last stages stay on screen')
+  assert.ok(shown.includes('Jenkins API error (503)'), 'the failure is shown')
+  p.unmount()
+})
+
+test('a late stage-log reply for a stage that is no longer open is ignored', async () => {
+  const p = await mount(panel, {
+    host: wiringHost({
+      'jenkins.stageLog': (input: { stageId: string }) =>
+        input.stageId === '7'
+          ? new Promise((resolve) =>
+              setTimeout(
+                () =>
+                  resolve({
+                    fullName: 'pipeline-app',
+                    buildNumber: 42,
+                    stageId: '7',
+                    nodes: [{ id: '30', name: 'sh', status: 'SUCCESS', text: 'OLD STAGE OUTPUT', hasMore: false }],
+                    nodesHidden: 0
+                  }),
+                400
+              )
+            )
+          : { fullName: 'pipeline-app', buildNumber: 42, stageId: '9', nodes: [], nodesHidden: 0 }
+    })
+  })
+  await p.press({ type: 'Button', text: 'pipeline-app' })
+  // The slow reply lands while the panel is settling after Back, so Back is pressed first.
+  const openStage = p.press({ type: 'Button', text: 'Compile' })
+  await sleep(50)
+  await p.press({ type: 'Button', text: '← Back to Job' })
+  await openStage
+  p.rerender()
+  assert.ok(!JSON.stringify(p.tree()).includes('OLD STAGE OUTPUT'), 'a reply for a closed stage is not drawn')
   p.unmount()
 })

@@ -9,7 +9,7 @@ Unofficial community plugin to monitor Jenkins CI/CD jobs, build queues, console
 - **Build Queue**: View queued builds, wait reasons, stuck/blocked states, and cancel queued items.
 - **Pipeline Stages**: The last 5 builds of a pipeline job, one row per stage with its status (text and icon) and duration. The latest build refreshes by itself while it runs. Jobs without a Stage View (for example freestyle jobs) show nothing.
 - **Job Detail & Console Log**: Inspect recent build history, trigger causes, duration, and view console output directly in the sidebar.
-- **Live Console Log**: A running build's log follows itself every 3 seconds, without Refresh. Large logs load their last 1 MiB. Search the loaded log, and save it with **Save log**.
+- **Live Console Log**: A running build's log follows itself every 3 seconds, without Refresh. Large logs show their end; each update is capped, and the panel says when output was skipped. Search the loaded log, and save it with **Save log**.
 - **Stage Logs**: Press a stage to read its output. Long output says so and links to the full build log.
 - **Build Details**: Commits, parameters used (password values stay hidden), and artifacts for each build, loaded when you open **Details**.
 - **Build Triggers**: Run `Build Now` or `Build with Parameters` (supporting String, Boolean, Choice, Password, and Text parameters) and stop active builds.

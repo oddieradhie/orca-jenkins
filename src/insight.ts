@@ -77,6 +77,21 @@ export function trimIncompleteUtf8(bytes: Uint8Array): number {
   return n
 }
 
+// Keeps the end of `text` so that its JSON encoding fits in `maxJsonBytes`. Returns trimmed=true when text was dropped from the front.
+export function boundLogText(text: string, maxJsonBytes: number): { text: string; trimmed: boolean } {
+  const enc = new TextEncoder()
+  const jsonBytes = (t: string) => enc.encode(JSON.stringify(t)).length
+  if (jsonBytes(text) <= maxJsonBytes) return { text, trimmed: false }
+  // Start from a size where even the worst case (6 bytes per \u escape) fits, then shrink if needed.
+  let tail = text.slice(text.length - Math.min(text.length, Math.floor(maxJsonBytes / 6)))
+  while (jsonBytes(tail) > maxJsonBytes) tail = tail.slice(Math.ceil(tail.length * 0.2))
+  const nl = tail.indexOf('\n')
+  if (nl >= 0 && nl < tail.length - 1) tail = tail.slice(nl + 1)
+  const code = tail.charCodeAt(0)
+  if (code >= 0xdc00 && code <= 0xdfff) tail = tail.slice(1)
+  return { text: tail, trimmed: true }
+}
+
 // Adds new text to the loaded text and keeps only the last `max` characters, cut at a line.
 export function appendLogText(prev: string, next: string, max: number): { text: string; cut: boolean } {
   const joined = prev + next

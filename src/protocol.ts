@@ -138,6 +138,8 @@ export type JenkinsConsoleLog = {
   error?: string
   // True when the first load kept only the tail of the log.
   cut?: boolean
+  // The answer skipped the oldest part of the new output (the log grew faster than one answer).
+  skipped?: boolean
   // X-Text-Size as Jenkins reported it (bytes).
   serverSize?: number
 }

@@ -8,6 +8,7 @@ export type LogChunk = {
   textSize: number
   serverSize?: number
   cut?: boolean
+  skipped?: boolean
   hasMore: boolean
   building: boolean
   result: string | null
@@ -17,6 +18,7 @@ export type LogChunk = {
 export type FollowView = {
   text: string
   cut: boolean
+  skipped: boolean
   building: boolean
   result: string | null
   buildNumber: number
@@ -38,6 +40,7 @@ export class LogFollower {
   private offset: number | undefined = undefined
   private text = ''
   private cut = false
+  private skipped = false
   private building = true
   private result: string | null = null
   private buildNumber = 0
@@ -113,6 +116,7 @@ export class LogFollower {
       this.offset = undefined
       this.text = ''
       this.cut = false
+      this.skipped = false
       this.emit()
       this.schedule(0)
       return
@@ -121,6 +125,7 @@ export class LogFollower {
     const next = appendLogText(this.text, chunk.text, LOG_TEXT_MAX_CHARS)
     this.text = next.text
     this.cut = this.cut || Boolean(chunk.cut) || next.cut
+    this.skipped = this.skipped || Boolean(chunk.skipped)
     this.offset = chunk.textSize
     this.emit()
 
@@ -151,6 +156,7 @@ export class LogFollower {
     this.deps.onChange({
       text: this.text,
       cut: this.cut,
+      skipped: this.skipped,
       building: this.building,
       result: this.result,
       buildNumber: this.buildNumber,

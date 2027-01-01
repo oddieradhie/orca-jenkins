@@ -20,6 +20,7 @@ import type {
 import { compareJobs } from './protocol'
 import {
   artifactHref,
+  boundLogText,
   LOG_TAIL_BYTES,
   logHtmlToText,
   MAX_ARTIFACTS,
@@ -41,6 +42,9 @@ const DEFAULT_POLL_INTERVAL_SEC = 30
 const MIN_POLL_INTERVAL_SEC = 10
 const MAX_POLL_INTERVAL_SEC = 3600
 const REQUEST_TIMEOUT_MS = 12000
+const STAGE_LOG_DEADLINE_MS = 20000
+// Text part of one console answer (JSON-encoded). The panel result limit is 1 MiB; keep well under it.
+const LOG_ANSWER_TEXT_JSON_BYTES = 400 * 1024
 
 type JenkinsConfig = {
   jenkinsUrl: string
@@ -442,11 +446,12 @@ async function jenkinsJson<T>(
 // so a hanging body cannot hang a poll.
 async function withTimeout<T>(
   parent: AbortSignal | undefined,
-  run: (signal: AbortSignal) => Promise<T>
+  run: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = REQUEST_TIMEOUT_MS
 ): Promise<T> {
   const controller = new AbortController()
   const onParentAbort = () => controller.abort()
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   if (parent) {
     if (parent.aborted) controller.abort()
     else parent.addEventListener('abort', onParentAbort, { once: true })
@@ -482,6 +487,7 @@ type LogChunk = {
   textSize: number
   hasMore: boolean
   cut: boolean
+  skipped: boolean
   serverSize?: number
 }
 
@@ -516,13 +522,20 @@ async function readLogChunk(
     if (nl >= 0) head = nl + 1
   }
   const keep = trimIncompleteUtf8(bytes)
-  const text = new TextDecoder().decode(bytes.subarray(head, keep))
   const serverSize = parseSize(res.headers.get('X-Text-Size'))
+  // The next start is Jenkins' byte count, not our body length: progressiveText changes the
+  // body (CRLF, stripped console notes). Only an incomplete trailing character is read again.
+  const textSize =
+    serverSize !== undefined ? serverSize - (bytes.length - keep) : offset + keep
+  const decoded = new TextDecoder().decode(bytes.subarray(head, keep))
+  // Bound the JSON answer. For a poll this drops the oldest part of the new output.
+  const bounded = boundLogText(decoded, LOG_ANSWER_TEXT_JSON_BYTES)
   return {
-    text,
-    textSize: offset + keep,
+    text: bounded.text,
+    textSize,
     hasMore: res.headers.get('X-More-Data') === 'true',
-    cut,
+    cut: cut || (from === undefined && bounded.trimmed),
+    skipped: from !== undefined && bounded.trimmed,
     ...(serverSize !== undefined ? { serverSize } : {})
   }
 }
@@ -1282,6 +1295,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         building: Boolean(metaRes.building || chunk.hasMore),
         result: metaRes.result ?? null,
         ...(chunk.cut ? { cut: true } : {}),
+        ...(chunk.skipped ? { skipped: true } : {}),
         ...(chunk.serverSize !== undefined ? { serverSize: chunk.serverSize } : {})
       } satisfies JenkinsConsoleLog)
     } catch (err) {
@@ -1333,23 +1347,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const path = jobApiPath(fullName)
     if (!isConfigured(config) || !path) return fail('Jenkins is not configured.')
 
+    // One deadline for the whole answer, below the panel's 30 s request limit.
+    const deadline = Date.now() + STAGE_LOG_DEADLINE_MS
+    const remaining = () => Math.max(0, deadline - Date.now())
     const buildPath = `${path}/${build}`
     try {
-      const described = await withTimeout(signal, (s) =>
-        jenkinsJson<{ stageFlowNodes?: unknown }>(config, `${buildPath}/execution/node/${stage}/wfapi/describe`, s)
+      const described = await withTimeout(
+        signal,
+        (s) =>
+          jenkinsJson<{ stageFlowNodes?: unknown }>(config, `${buildPath}/execution/node/${stage}/wfapi/describe`, s),
+        Math.min(REQUEST_TIMEOUT_MS, remaining())
       )
       const flowNodes = (Array.isArray(described.stageFlowNodes) ? described.stageFlowNodes : [])
         .filter(isObject)
         .map((n) => ({ id: positiveInt(n.id), name: String(n.name ?? ''), status: String(n.status ?? 'UNKNOWN') }))
         .filter((n): n is { id: number; name: string; status: string } => n.id !== null)
 
-      // One node at a time: bounded concurrency, and a cancelled poll stops the loop.
+      // The last steps are the ones that failed; read them in order, one at a time.
       const nodes: JenkinsStageLogNode[] = []
-      for (const node of flowNodes.slice(0, MAX_STAGE_NODES)) {
-        if (signal?.aborted) break
+      for (const node of flowNodes.slice(-MAX_STAGE_NODES)) {
+        if (signal?.aborted || remaining() <= 0) break
         try {
-          const log = await withTimeout(signal, (s) =>
-            jenkinsJson<{ text?: unknown; hasMore?: unknown }>(config, `${buildPath}/execution/node/${node.id}/wfapi/log`, s)
+          const log = await withTimeout(
+            signal,
+            (s) =>
+              jenkinsJson<{ text?: unknown; hasMore?: unknown }>(config, `${buildPath}/execution/node/${node.id}/wfapi/log`, s),
+            Math.min(REQUEST_TIMEOUT_MS, remaining())
           )
           nodes.push({
             id: String(node.id),
@@ -1367,7 +1390,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         buildNumber: build,
         stageId: String(stage),
         nodes,
-        nodesHidden: Math.max(0, flowNodes.length - MAX_STAGE_NODES)
+        // Steps not read: earlier ones, and any cut off by the deadline.
+        nodesHidden: flowNodes.length - nodes.length
       } satisfies JenkinsStageLog)
     } catch (err) {
       return fail(errorMessage(err))

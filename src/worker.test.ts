@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mount, mountWorker, test, type TestWorker } from 'orca/testing'
 import * as panel from './panel'
-import type { JenkinsDashboardData, JenkinsJobDetail } from './protocol'
+import type { JenkinsConsoleLog, JenkinsDashboardData, JenkinsJobDetail } from './protocol'
 import * as main from './worker'
 
 const originalFetch = globalThis.fetch
@@ -655,7 +655,7 @@ test('stage log turns Jenkins HTML into plain text, bounds nodes, and refuses in
     const u = String(url)
     requested.push(u)
     if (u.includes('/42/execution/node/7/wfapi/describe')) return jsonResp(200, { stageFlowNodes: nodes })
-    if (u.includes('/42/execution/node/20/wfapi/log')) {
+    if (u.includes('/42/execution/node/22/wfapi/log')) {
       return jsonResp(200, {
         text:
           '<span class="timestamp"><b>02:11:06</b> </span><span style="display: none">[2026-12-31T19:11:06.828Z]</span>' +
@@ -673,6 +673,8 @@ test('stage log turns Jenkins HTML into plain text, bounds nodes, and refuses in
   assert.equal(log.error, undefined)
   assert.equal(log.nodes.length, 10, 'at most 10 flow nodes are read')
   assert.equal(log.nodesHidden, 2)
+  assert.equal(log.nodes[0]?.id, '22', 'the last 10 steps are kept, the failing one is usually last')
+  assert.equal(log.nodes[9]?.id, '31')
   assert.equal(log.nodes[0]?.text, '02:11:06 echo <script>alert(1)</script> &lt;')
   assert.equal(log.nodes[0]?.hasMore, true)
   assert.equal(log.nodes[1]?.text, 'step ok')
@@ -749,4 +751,86 @@ test('build detail and stage log refuse invalid ids before any request', async (
   const detailText = await activeWorker.request('jenkins.buildDetail', { fullName: 'pipeline-app', buildNumber: 1.5 })
   assert.equal(detailText.error, 'Invalid build number.')
   assert.equal(requested.length, 0)
+})
+
+// Jenkins-like file: its X-Text-Size is the file's byte count, but the body it sends is
+// changed (CRLF, or console notes stripped), so body length and byte count differ.
+for (const variant of ['crlf', 'strip'] as const) {
+  test(`consoleLog follows Jenkins byte offsets when the body is ${variant === 'crlf' ? 'longer' : 'shorter'} than the byte count`, async () => {
+    const state = { file: 'start of the build\n' }
+    const transform = (part: string) =>
+      variant === 'crlf'
+        ? part.replace(/\n/g, '\r\n')
+        : part.replace(/<!--note-->[^\n]*\n/g, '')
+    const starts: number[] = []
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      const u = String(url)
+      if (u.includes('/9/logText/progressiveText')) {
+        const start = Number(new URL(u).searchParams.get('start') ?? '0')
+        const headers = { 'X-Text-Size': String(new TextEncoder().encode(state.file).length), 'X-More-Data': 'false' }
+        if ((init?.method ?? 'GET') === 'HEAD') return bytesResp(new Uint8Array(), headers)
+        starts.push(start)
+        const bytes = new TextEncoder().encode(state.file)
+        // Like Jenkins: an offset past the end gets the whole log again.
+        const from = start <= bytes.length ? start : 0
+        const body = transform(new TextDecoder().decode(bytes.subarray(from)))
+        return bytesResp(new TextEncoder().encode(body), headers)
+      }
+      if (u.includes('/9/api/json')) return jsonResp(200, { number: 9, building: true, result: null })
+      return defaultRoute()
+    }) as typeof fetch
+    activeWorker = await mountWorker(main, { host: jenkinsHost() })
+
+    const first = await activeWorker.request('jenkins.consoleLog', { fullName: 'j', buildNumber: 9 })
+    let seen = first.text
+    let size = first.textSize
+    assert.equal(size, state.file.length, 'first answer ends at Jenkins byte count')
+
+    for (let i = 0; i < 13; i += 1) {
+      state.file += variant === 'strip' ? `<!--note-->hidden ${i}\nline ${i}\n` : `line ${i} "q" \u001b[32mok\u001b[0m\n`
+      const next: JenkinsConsoleLog = await activeWorker.request('jenkins.consoleLog', { fullName: 'j', buildNumber: 9, start: size })
+      assert.equal(next.textSize, new TextEncoder().encode(state.file).length, `poll ${i} ends at byte count`)
+      assert.equal(next.serverSize, next.textSize)
+      assert.equal(next.skipped, undefined, 'no text was skipped')
+      seen += next.text
+      size = next.textSize
+    }
+    assert.equal(starts.every((st, idx) => idx === 0 || st <= new TextEncoder().encode(state.file).length), true)
+    // Every poll started at the previous end: no full reload.
+    assert.equal(starts.filter((st, idx) => idx > 0 && st === 0).length, 0, 'no poll restarted from 0')
+    assert.ok(!seen.includes('hidden') || variant === 'crlf', 'stripped notes never show up')
+    assert.ok(seen.includes('line 12'))
+  })
+}
+
+test('a log answer stays under 512 KiB of JSON, even for a 3 MB log full of quotes and ANSI codes', async () => {
+  const line = '"quoted" \u001b[31mred\u001b[0m \u00e9 output line\n'
+  const state = { file: line.repeat(30000) }
+  const json = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).length
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    const u = String(url)
+    if (u.includes('/11/logText/progressiveText')) {
+      const start = Number(new URL(u).searchParams.get('start') ?? '0')
+      const bytes = new TextEncoder().encode(state.file)
+      const headers = { 'X-Text-Size': String(bytes.length), 'X-More-Data': 'false' }
+      if ((init?.method ?? 'GET') === 'HEAD') return bytesResp(new Uint8Array(), headers)
+      return bytesResp(bytes.subarray(start > bytes.length ? 0 : start), headers)
+    }
+    if (u.includes('/11/api/json')) return jsonResp(200, { number: 11, building: true, result: null })
+    return defaultRoute()
+  }) as typeof fetch
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+
+  const first = await activeWorker.request('jenkins.consoleLog', { fullName: 'j', buildNumber: 11 })
+  assert.ok(json(first) <= 512 * 1024, `first answer is ${json(first)} bytes`)
+  assert.equal(first.cut, true)
+  assert.equal(first.textSize, new TextEncoder().encode(state.file).length)
+
+  // The log grows by 3 MB while the panel was paused: one answer, bounded, and it says so.
+  state.file += line.repeat(30000)
+  const grown = await activeWorker.request('jenkins.consoleLog', { fullName: 'j', buildNumber: 11, start: first.textSize })
+  assert.ok(json(grown) <= 512 * 1024, `delta answer is ${json(grown)} bytes`)
+  assert.equal(grown.skipped, true, 'the answer says that output was skipped')
+  assert.equal(grown.textSize, new TextEncoder().encode(state.file).length)
+  assert.ok(grown.text.endsWith(line))
 })
