@@ -2,6 +2,9 @@ import { assert, test } from 'orca/testing'
 import {
   appendLogText,
   boundLogText,
+  displayJobName,
+  displaySplit,
+  newestBuilds,
   artifactHref,
   logHtmlToText,
   matchLogLines,
@@ -278,4 +281,32 @@ test('boundLogText keeps the largest tail that fits, not a fraction of the limit
   assert.ok(json(bounded.text) >= limit * 0.9, `keeps ${json(bounded.text)} of ${limit} bytes`)
   assert.ok(bounded.text.endsWith(line), 'keeps the end of the log')
   assert.ok(boundLogText('short', limit).text === 'short' && !boundLogText('short', limit).trimmed)
+})
+
+const recentRow = (jobFullName: string, timestamp: number, number: number) => ({
+  jobFullName,
+  url: '',
+  number,
+  result: 'SUCCESS',
+  building: false,
+  timestamp,
+  duration: 1
+})
+
+test('newestBuilds keeps one row per job, the newest, so a job listed twice is not shown twice', () => {
+  const rows = newestBuilds([recentRow('demo-a', 100, 1), recentRow('demo-a', 300, 3), recentRow('demo-b', 200, 2)])
+  assert.deepEqual(
+    rows.map((r) => [r.jobFullName, r.number]),
+    [
+      ['demo-a', 3],
+      ['demo-b', 2]
+    ]
+  )
+})
+
+test('a multibranch name is split before it is decoded, so the branch keeps its slash', () => {
+  assert.deepEqual(displaySplit('team/feature%2FDEMO-1'), { shortName: 'feature/DEMO-1', folder: 'team' })
+  assert.deepEqual(displaySplit('feature%2FDEMO-1'), { shortName: 'feature/DEMO-1', folder: '' })
+  assert.equal(displayJobName('team/feature%2FDEMO-1'), 'team/feature/DEMO-1')
+  assert.deepEqual(displaySplit('team/100%'), { shortName: '100%', folder: 'team' }, 'a bad escape shows as it is')
 })

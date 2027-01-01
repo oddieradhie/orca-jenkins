@@ -31,6 +31,7 @@ import {
   MAX_STAGE_RUNS,
   newestBuilds,
   positiveInt,
+  uniqueJobs,
   recentFromJobs,
   skipLeadingContinuation,
   trimIncompleteUtf8
@@ -241,7 +242,7 @@ function extractVersionFromParams(params: Record<string, string>): string | unde
 const INTERRUPTED_ACTION = /InterruptedBuildAction/
 const INTERRUPTION_CAUSE = /CauseOfInterruption/
 const USER_INTERRUPTION_CAUSE = /CauseOfInterruption\$UserInterruption/
-const STARTED_BY_PERSON = /^Started by (?:user |.+? by )(.+)$/
+const STARTED_BY_PERSON = /^Started by (?:user |.+? push by )(.+)$/
 const ABORTED_BY_TEXT = /^Aborted by (.+)$/
 
 function nameOf(c: RawCause | undefined, pattern: RegExp): string | undefined {
@@ -383,7 +384,7 @@ export function flattenJobs(
       isFavorite: favorites.has(fullName)
     })
   }
-  return result
+  return uniqueJobs(result)
 }
 
 function summarizeConfig(config: JenkinsConfig): JenkinsConfigSummary {
@@ -1012,6 +1013,8 @@ export async function fetchDashboard(
       counts.building = activeBuilds.length
     }
 
+    // An aborted refresh (disconnect or a newer refresh) writes nothing and posts nothing.
+    if (signal?.aborted) return emptyDashboard(config, { needsSetup: false, error: 'Refresh stopped' })
     const data: JenkinsDashboardData = cleanJson({
       jobs,
       queue,
@@ -1037,6 +1040,7 @@ export async function fetchDashboard(
     return data
   } catch (err) {
     const message = errorMessage(err)
+    if (signal?.aborted) return emptyDashboard(config, { needsSetup: false, error: 'Refresh stopped' })
     orca.log(`Jenkins fetchDashboard failed: ${message}`)
 
     const cached = (await orca.storage.get(CACHE_KEY)) as JenkinsDashboardData | null
@@ -1061,8 +1065,10 @@ export async function fetchDashboard(
 
 async function refreshAndBroadcast(orca: OrcaWorkerApi): Promise<JenkinsDashboardData> {
   activeAbort?.abort()
-  activeAbort = new AbortController()
-  const data = await fetchDashboard(orca, activeAbort.signal)
+  const abort = new AbortController()
+  activeAbort = abort
+  const data = await fetchDashboard(orca, abort.signal)
+  if (abort.signal.aborted) return data
   orca.panels.post('jenkins.refreshed', data)
   return data
 }

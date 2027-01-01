@@ -736,3 +736,47 @@ test('a Recent Builds row labels its result in words, and a build with no result
   assert.ok(JSON.stringify(pending.tree()).includes('#14 Pending'), 'no result and not building is Pending')
   pending.unmount()
 })
+
+test('a multibranch branch name keeps its slash in Running Now and Recent Builds', async () => {
+  const p = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'jenkins.dashboard': {
+          ...dashboard,
+          jobs: [],
+          activeBuilds: [
+            { jobFullName: 'team/feature%2FDEMO-1', displayName: 'x', number: 4, building: true, result: null, timestamp: now - 1000, duration: 0, url: '' }
+          ],
+          recentBuilds: [recentRow({ jobFullName: 'team/feature%2FDEMO-1', number: 4 })]
+        }
+      }
+    })
+  })
+  const texts: string[] = []
+  const walk = (node: unknown): void => {
+    if (typeof node === 'string') texts.push(node)
+    else if (Array.isArray(node)) node.forEach(walk)
+    else if (node && typeof node === 'object' && 'children' in node) walk((node as { children: unknown }).children)
+  }
+  walk(p.tree())
+  assert.ok(texts.includes('feature/DEMO-1'), `the branch reads feature/DEMO-1: ${JSON.stringify(texts)}`)
+  assert.ok(texts.includes('team'), 'the folder is the part before the first slash')
+  assert.ok(!texts.some((t) => t === 'DEMO-1'), 'the branch is not cut at its encoded slash')
+  p.unmount()
+})
+
+test('the job heading shows the decoded name of a multibranch job', async () => {
+  const richJob = { ...job, fullName: 'team/feature%2FDEMO-1', name: 'feature%2FDEMO-1' }
+  const p = await mount(panel, {
+    host: recentHost([recentRow({ jobFullName: 'team/feature%2FDEMO-1', number: 4 })], {
+      'jenkins.jobDetail': { job: richJob, builds: [], parameters: [] },
+      'jenkins.stages': { fullName: 'team/feature%2FDEMO-1', runs: [] }
+    }, [richJob])
+  })
+  await p.press({ type: 'Button', text: 'feature/DEMO-1' })
+  p.rerender()
+  const shown = JSON.stringify(p.tree())
+  assert.ok(shown.includes('"Heading"') && shown.includes('feature/DEMO-1'), 'the heading shows the decoded name')
+  assert.ok(!shown.includes('feature%2FDEMO-1'), 'the encoded name is not drawn')
+  p.unmount()
+})

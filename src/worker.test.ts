@@ -1083,3 +1083,71 @@ test('a lean read that hangs is dropped after 10 s, and the dashboard loads from
   assert.equal(data.error, undefined)
   assert.equal(data.recentBuilds?.[0]?.jobFullName, 'demo-app')
 })
+
+test('an upstream project named "deploy by night" is not a person', () => {
+  const b = buildOf('SUCCESS', [
+    CAUSE_ACTION([{ shortDescription: 'Started by timer' }, { shortDescription: 'Started by upstream project deploy by night' }])
+  ])
+  assert.equal(b.cause, 'Started by timer', 'no person in either cause, so the first start cause stays')
+})
+
+test('a job listed twice in the jobs tree, or twice in the lean read, appears once', async () => {
+  const twice = [recentBuildJob('demo-app', 4000, 7), recentBuildJob('demo-app', 5000, 8)]
+  dashboardRoutes(twice, twice)
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+  const data = await activeWorker.request('jenkins.dashboard', { force: true })
+  assert.equal(data.jobs.length, 1, 'the jobs tree keeps one job')
+  assert.equal(data.recentBuilds?.length, 1, 'Recent Builds keeps one row for it')
+  assert.equal(data.recentBuilds?.[0]?.number, 8, 'the newest row is kept')
+})
+
+const waitFor = async (cond: () => boolean, ms = 3000) => {
+  const until = Date.now() + ms
+  while (!cond() && Date.now() < until) await new Promise((r) => setTimeout(r, 10))
+}
+
+test('aborting a refresh aborts the lean read too', async () => {
+  let leanSignal: AbortSignal | undefined
+  let leanStarted = false
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    const u = decodeURIComponent(String(url))
+    if (u.includes('causes[')) {
+      leanSignal = init?.signal ?? undefined
+      leanStarted = true
+      return new Promise(() => {}) as never
+    }
+    return defaultRoute()
+  }) as typeof fetch
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+  void activeWorker.command('jenkins.refresh').catch(() => {})
+  await waitFor(() => leanStarted)
+  assert.ok(leanStarted, 'the lean read started')
+  await activeWorker.deactivate()
+  assert.ok(leanSignal?.aborted, 'the lean read is aborted with the refresh')
+})
+
+test('a refresh stopped by a disconnect writes no cache and posts nothing', async () => {
+  let jobsStarted = false
+  let release: () => void = () => {}
+  globalThis.fetch = (async (url: unknown) => {
+    const u = decodeURIComponent(String(url))
+    if (u.includes('causes[')) return defaultRoute()
+    if (u.includes('/api/json?tree=jobs[')) {
+      jobsStarted = true
+      await new Promise<void>((resolve) => {
+        release = resolve
+      })
+      return jsonResp(200, { jobs: [] })
+    }
+    return defaultRoute()
+  }) as typeof fetch
+  activeWorker = await mountWorker(main, { host: jenkinsHost() })
+  const before = activeWorker.posts.length
+  void activeWorker.command('jenkins.refresh').catch(() => {})
+  await waitFor(() => jobsStarted)
+  await activeWorker.deactivate()
+  release()
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(activeWorker.posts.length, before, 'no jenkins.refreshed after the disconnect')
+  assert.equal(activeWorker.host.data().storage['cachedDashboard'], undefined, 'no cache written')
+})

@@ -52,6 +52,7 @@ import type {
 import { compareJobs } from './protocol'
 import {
   displayJobName,
+  displaySplit,
   matchLogLines,
   recentFromJobs,
   splitForView,
@@ -984,7 +985,7 @@ function ConsoleLogView({
 
       <Row justify="between" align="center">
         <Text size="sm" weight="semibold">
-          {job.fullName} #{log.buildNumber}
+          {displayJobName(job.fullName)} #{log.buildNumber}
         </Text>
         {loading && <Spinner size="sm" label="Loading console log" />}
         {following && !loading && <Text size="xs" muted>Live · updates every 3 s</Text>}
@@ -1101,7 +1102,7 @@ function JobDetailView({ job }: { job: JenkinsJob }) {
         <Stack gap="sm">
           <Row justify="between" align="center">
             <Stack gap="xs">
-              <Heading level={3}>{activeJob.name}</Heading>
+              <Heading level={3}>{displayJobName(activeJob.name)}</Heading>
               {activeJob.folder && (
                 <Text size="xs" tone="secondary">
                   {activeJob.folder}
@@ -1456,7 +1457,7 @@ function JobCard({ job }: { job: JenkinsJob }) {
               {job.isFavorite ? '★' : '☆'}
             </Button>
             <Button size="xs" variant="ghost" onPress={() => void openJobDetail(job)}>
-              {job.name}
+              {displayJobName(job.name)}
             </Button>
           </Row>
           <Row gap="xs" align="center">
@@ -1472,7 +1473,7 @@ function JobCard({ job }: { job: JenkinsJob }) {
         )}
 
         {job.building && last?.estimatedDuration && last.estimatedDuration > 0 && (
-          <Progress label={`${job.name} progress`} value={buildProgressPercent(last)} />
+          <Progress label={`${displayJobName(job.name)} progress`} value={buildProgressPercent(last)} />
         )}
 
         <Row justify="between" align="center">
@@ -1504,13 +1505,9 @@ function JobCard({ job }: { job: JenkinsJob }) {
   )
 }
 
+// Takes the raw name: the split happens before the decode (see displaySplit).
 function splitJobName(fullName: string): { shortName: string; folder: string } {
-  const idx = fullName.lastIndexOf('/')
-  if (idx <= 0) return { shortName: fullName, folder: '' }
-  return {
-    folder: fullName.slice(0, idx),
-    shortName: fullName.slice(idx + 1)
-  }
+  return displaySplit(fullName)
 }
 
 function compactText(text: string, maxLen = 34): string {
@@ -1651,7 +1648,7 @@ function FolderCard({ folder }: { folder: FolderSummary }) {
             set(visibleLimitAtom, 40)
           }}
         >
-          {`📁 ${folder.name}`}
+          {`📁 ${displayJobName(folder.name)}`}
         </Button>
         <Row gap="xs" align="center">
           {folder.building > 0 && <Badge tone="accent">{`⚡${folder.building}`}</Badge>}
@@ -1963,9 +1960,8 @@ function BuildsHistoryView({
   const makeStubJob = (fullName: string, url: string, build?: JenkinsRecentBuild): JenkinsJob => {
     const existing = jobs.find((j) => j.fullName === fullName)
     if (existing) return existing
-    const shown = displayJobName(fullName).split('/')
-    const name = shown[shown.length - 1] ?? fullName
-    const folder = shown.length > 1 ? shown.slice(0, -1).join('/') : undefined
+    const { shortName: name, folder: shownFolder } = displaySplit(fullName)
+    const folder = shownFolder || undefined
     const building = build ? build.building : true
     return {
       fullName,
@@ -2067,7 +2063,7 @@ function BuildsHistoryView({
         ) : (
           recent.map((r) => {
             const shownName = displayJobName(r.jobFullName)
-            const { shortName, folder } = splitJobName(shownName)
+            const { shortName, folder } = splitJobName(r.jobFullName)
             const stub = () => makeStubJob(r.jobFullName, r.url, r)
             return (
               <Box key={`${r.jobFullName}#${r.number}`} border={true} background="card" radius="md" padding="sm">

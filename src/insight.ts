@@ -157,22 +157,46 @@ export function artifactHref(jenkinsUrl: string, buildPath: string, relativePath
 export const RECENT_BUILDS_MAX = 20
 
 // Multibranch names arrive encoded (`group%2Frepo`). Display only; a bad escape shows as it is.
-export function displayJobName(fullName: string): string {
+export function decodeSegment(text: string): string {
   try {
-    return decodeURIComponent(fullName)
+    return decodeURIComponent(text)
   } catch {
-    return fullName
+    return text
   }
+}
+
+// The raw name is split on "/" first, then each part is decoded: `feature%2FDEMO-1` is one part.
+export function displayJobName(fullName: string): string {
+  return fullName.split('/').map(decodeSegment).join('/')
+}
+
+export function displaySplit(fullName: string): { shortName: string; folder: string } {
+  const parts = fullName.split('/')
+  return {
+    shortName: decodeSegment(parts[parts.length - 1] ?? fullName),
+    folder: parts.slice(0, -1).map(decodeSegment).join('/')
+  }
+}
+
+// One row per job: the first of its rows after the newest-first sort is kept.
+function onePerJob(rows: JenkinsRecentBuild[]): JenkinsRecentBuild[] {
+  const seen = new Set<string>()
+  return rows.filter((r) => (seen.has(r.jobFullName) ? false : (seen.add(r.jobFullName), true)))
+}
+
+export function uniqueJobs<T extends { fullName: string }>(jobs: T[]): T[] {
+  const seen = new Set<string>()
+  return jobs.filter((j) => (seen.has(j.fullName) ? false : (seen.add(j.fullName), true)))
 }
 
 // Newest first by timestamp, then by job name so equal times keep their order between polls.
 // Entries without a timestamp are skipped.
 export function newestBuilds(rows: JenkinsRecentBuild[], max = RECENT_BUILDS_MAX): JenkinsRecentBuild[] {
-  return rows
+  const sorted = rows
     .filter((r) => r.timestamp > 0)
     .slice()
     .sort((a, b) => b.timestamp - a.timestamp || (a.jobFullName < b.jobFullName ? -1 : a.jobFullName > b.jobFullName ? 1 : 0))
-    .slice(0, max)
+  return onePerJob(sorted).slice(0, max)
 }
 
 // The list built from the jobs tree, used when the lean read is not there.
