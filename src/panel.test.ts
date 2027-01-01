@@ -335,7 +335,8 @@ test('a failed job refresh while a build is queued keeps the recent builds', asy
   await sleep(200)
   p.rerender()
   assert.ok(detailCalls >= 2, 'the job flags were reloaded')
-  assert.ok(JSON.stringify(p.tree()).includes('Recent Builds'), 'recent builds stay when the reload fails')
+  // 'Triggered' is the cause text of the build row; the heading alone stays drawn with an empty list.
+  assert.ok(JSON.stringify(p.tree()).includes('Triggered'), 'recent builds stay when the reload fails')
   p.unmount()
 })
 
